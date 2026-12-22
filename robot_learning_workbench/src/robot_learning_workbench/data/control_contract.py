@@ -9,6 +9,19 @@ def _sha(value):
     return isinstance(value, str) and len(value) == 64 and all(c in '0123456789abcdef' for c in value)
 
 
+def correction_semantics(record):
+    """Identify the checked DeviceJointAdapter transform, independently of approval receipts."""
+    from scene_contract.effective_calibration import joint_profile
+
+    profile = joint_profile(record)
+    return digest(dict(schema=record['schema'], mapping=record['mapping_identity'],
+                       kinematics=record.get('kinematics_identity'), gravity=record['gravity_identity'],
+                       torque_reference=record.get('gravity_revalidation', {}).get('previous_identity'),
+                       side_camera=record.get('side_camera'),
+                       coefficients={key: getattr(profile, key)
+                                     for key in ('scale', 'offset_rad', 'sag_rad_per_nm')}))
+
+
 def execution_semantics(plan):
     """Bind verified Follower coordinates and camera geometry, independently of Scene labels."""
     from ..recipe import _plain
@@ -22,11 +35,9 @@ def execution_semantics(plan):
     if not all(scene.get(key) for key in fields) or not {'side', 'wrist'} <= scene['cameras'].keys():
         return None
     p2 = inputs.get('device_effective_calibration')
-    correction = None
-    if p2:
-        correction = p2['files'].get(Path(p2['path']).name)
-        if not _sha(correction):
-            return None
+    correction = p2.get('transform_sha256') if p2 else None
+    if p2 and not _sha(correction):
+        raise ValueError('Real/Sim 보정 변환 정보가 없습니다.')
     # Referenced calibration parameters or camera assets are identified by content.
     files = {item.path: item.sha256 for item in plan.scene.files}
     def bound(value):
@@ -42,8 +53,9 @@ def execution_semantics(plan):
     # Device encoder mapping comes from the selected and verified profile. Preserve
     # every non-encoder transform (including baked geometry and camera calibration).
     transforms = {key: record for key, record in records.items() if record['kind'] != 'encoder_mapping'}
-    return digest(dict(schema='so101.execution-basis/1', geometry=bound(geometry), transforms=bound(transforms),
-                       follower=_plain(follower), correction=correction))
+    basis = dict(schema='so101.execution-basis/2', geometry=bound(geometry), transforms=bound(transforms),
+                 follower=_plain(follower), correction=correction)
+    return digest(basis)
 
 
 def contract_differences(expected, actual, *, simulation=False):

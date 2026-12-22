@@ -285,7 +285,7 @@ def test_real_sim_refreshes_existing_selector_after_external_package_removal(exp
 
     workspace, project, _, _=exported_scene
     config=_bind_synthetic_configuration(workspace,project)
-    (config.parent/'effective_calibration.json').write_text('[')
+    (config.parent/'real_sim_calibration.json').write_text('[')
     qt('''
 import sys,time
 from pathlib import Path

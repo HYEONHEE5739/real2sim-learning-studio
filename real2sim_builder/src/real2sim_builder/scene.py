@@ -3,7 +3,7 @@ import copy,re
 from functools import lru_cache
 from pathlib import Path
 import numpy as np
-from .files import digest, path_has_symlink, relocated_export_path, resolved_within, sha
+from .files import digest, path_has_symlink, resolved_within, sha
 GEOMETRY_CONSTRAINT_SCHEMA = 'real2sim.geometry-constraints/1'
 WORKFLOW_SCHEMA = 'so101.scene-workflow/1'
 
@@ -80,7 +80,7 @@ def local_path(root, relative):
             raise ValueError('Workspace asset symlink is forbidden')
         resolved_within(base, target, message='Workspace asset escapes Library')
         return target
-    return resolved_within(Path(root), relocated_export_path(Path(root) / relative),
+    return resolved_within(Path(root), Path(root) / relative,
                            message='Asset path escapes package')
 
 

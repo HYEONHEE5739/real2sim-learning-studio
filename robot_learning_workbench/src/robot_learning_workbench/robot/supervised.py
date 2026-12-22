@@ -1,7 +1,7 @@
 """A session-local six-axis command capability; RO device APIs stay RO.
 
 SDK: LeRobot0.4.1 MotorsBus.sync_write(num_retry=0).
-A slow move and live following each require their own current user command.
+One explicit request authorizes a checked, fixed approach and live following.
 Policy control uses a separate capability after the Real Evaluation preflight.
 """
 
@@ -95,7 +95,7 @@ class Teleoperation:
     max_joint_delta_rad = 0.05
     max_tracking_error_rad = 0.15
 
-    def __init__(self, leader, follower, *, model_bounds, session_id, device_source=None):
+    def __init__(self, leader, follower, *, model_bounds, session_id, device_source=None, plan=None):
         self.leader = leader
         self.follower = follower
         self.bounds = model_bounds
@@ -114,23 +114,38 @@ class Teleoperation:
         self.last_feedback = None
         self.cancelled = lambda: False
         self.last_goal_rad = None
-        self.path = MemoryAlignmentPath() if device_source == 'memory' else None
+        self.path = None
+        self.device_source = device_source
+        self.path_error = 'Follower 설정 옆 teleop-alignment.json 설치 점검 자료가 필요합니다.'
+        if device_source == 'memory':
+            self.path = MemoryAlignmentPath()
+        elif device_source == 'hardware' and plan and 'teleop_alignment' in plan.resolved_inputs:
+            from .alignment import InstalledPath
+            try:
+                self.path = InstalledPath(plan, follower)
+            except Exception as exc:
+                # Failed physical clearance only disables the approach, never observation.
+                self.path_error = f'teleop-alignment.json 확인 필요 · {exc}'
         self.offer = self._offered_binding = None
         self.motion = None
         self.alignment_end_ns = 0
 
     def _binding(self):
         return (self.session_id, self.path, tuple(tuple(self.bounds[n]) for n in JOINTS), *(
-            (id(device), id(device.bus), device.precision_mapper.metadata()['sha256'])
+            (id(device), id(device.bus), device._sdk_bus, repr(getattr(device, 'usb_identity', None)),
+             device.precision_mapper.metadata()['sha256'])
             for device in (self.leader, self.follower)))
 
     def _verify_path(self, start, end):
-        # Neither a registered simulation nor a camera feed certifies a physical
-        # sweep. No hardware drive/clearance evidence provider is available.
-        if not isinstance(self.path, MemoryAlignmentPath) or any(
-                d._sdk_bus or getattr(d, 'usb_identity', None) for d in (self.leader, self.follower)):
-            raise ValueError('실물 저속 이동 차단 · 현재 배치의 로봇 형상·자체 충돌·테이블·장애물·'
-                             '그리퍼 끼임과 축별 속도·가속도 한계를 검증할 자료가 없습니다.')
+        from .alignment import InstalledPath
+        if self.path is None:
+            raise ValueError('실물 저속 이동 차단 · ' + self.path_error)
+        if isinstance(self.path, InstalledPath):
+            if self.device_source != 'hardware' or self.path.usb != self.follower.usb_identity:
+                raise ValueError('설치 점검과 현재 장치 불일치')
+        elif (self.device_source != 'memory' or not isinstance(self.path, MemoryAlignmentPath)
+              or any(d._sdk_bus or getattr(d, 'usb_identity', None) for d in (self.leader, self.follower))):
+            raise ValueError('실물 저속 이동 차단 · 실제 설치 검증 자료 필요')
         self.path.check(start, end)
 
     def _far(self, measured, target):
@@ -194,6 +209,8 @@ class Teleoperation:
 
     def _check_activation(self):
         self.require_heartbeat()
+        if not self.leader.bus.is_connected or not self.follower.bus.is_connected:
+            raise ValueError('Teleoperation device disconnected')
         if self.cancelled():
             raise ValueError('Teleoperation stopped before activation')
 
@@ -214,6 +231,8 @@ class Teleoperation:
                 raise ValueError('Leader 실측 범위 이탈 · ' + describe_motor_margin(name, margin))
 
     def _target(self, *, step_bounds=None):
+        if not self.leader.bus.is_connected:
+            raise ValueError('Leader disconnected')
         measured, interval = self.leader.read()
         self._check_leader_range()
         target, command, details = command_target(
@@ -280,7 +299,7 @@ class Teleoperation:
         if preflight:
             goals, _ = self._activation_goals(current, measured, current['raw'])
             if current['slow_move'] and goals != current['raw']:
-                raise ValueError('저속 이동 시작 시 이미 켜진 축의 유지 목표가 실측과 다릅니다')
+                raise ValueError('저속 이동은 초기 목표와 실측 RAW가 같아야 합니다. 측정 범위 안의 정지 자세를 확인하세요.')
         if current['slow_move']:
             if self._offered_binding != self._binding() or current['raw'] != self.follower.last_raw:
                 raise ValueError('저속 이동 승인 이후 Follower 자세·장치·보정 변경')
@@ -477,7 +496,9 @@ class Teleoperation:
             self._check_activation()
             if move:
                 self.motion = AlignmentMotion(self.path, goal_rad, target, self.last_tick_ns,
-                                              binding=self._offered_binding, measured=measured)
+                                              binding=self._offered_binding, measured=measured,
+                                              quantum=np.abs([self.follower.profile['joints'][n]['rad_per_count']
+                                                              for n in JOINTS]))
             else:
                 self._offered_binding = None
                 self.active = True
@@ -508,9 +529,9 @@ class Teleoperation:
             )
         )
 
-    def tick(self, request=None):
+    def tick(self):
         try:
-            return self._tick(retried=False, request=request)
+            return self._tick(retried=False)
         except _RefreshBeforeWrite:
             return self._tick(retried=True)
 
@@ -520,49 +541,57 @@ class Teleoperation:
             raise ValueError('저속 이동 중 장치 또는 보정 변경')
         if self.leader.bus.sync_read('Torque_Enable', normalize=False) != dict.fromkeys(JOINTS, 0):
             raise ValueError('Leader Torque changed during alignment')
-        live, _, details, interval = self._target()
-        if any(not 0 <= read['end']['monotonic_ns'] - read['start']['monotonic_ns'] <= 100_000_000
-               for read in (feedback, interval)):
-            raise ValueError('저속 이동 피드백 수신 기한 초과')
+        _, _, details, interval = self._target()
+        self._alignment_deadline(feedback, interval)
         motion = self.motion
-        if motion.settled:
-            if np.any(np.abs(motion.end - q) > self.path.settled_error):
-                raise ValueError('이동 완료 후 Follower 유지 자세 이탈')
-            requested = motion.end
-        else:
-            requested = motion.advance(time.monotonic_ns(), feedback['end']['monotonic_ns'], q)
+        requested = motion.advance(time.monotonic_ns(), feedback['end']['monotonic_ns'], q)
         target, command, _ = encode_model_target(requested, follower=self.follower, model_bounds=self.bounds)
         if np.any((target < step_bounds[:, 0]) | (target > step_bounds[:, 1])):
             raise ValueError('저속 목표가 이전 명령 또는 실측 기준 한계 초과')
         if motion.settled and self.follower.bus.sync_read('Goal_Position', normalize=False) != command:
             raise ValueError('이동 완료 후 Follower 유지 목표 재독 불일치')
         self.last_attempt.update(reachable_model_rad=motion.end.tolist(), alignment=True)
-        return target, command, details, interval, live
+        return target, command, details, interval
 
     def _alignment_deadline(self, feedback, leader_interval):
         now = time.monotonic_ns()
         self._check_activation()
-        if ((not self.motion.settled and now > self.motion.deadline)
-                or any(not 0 <= now - read['end']['monotonic_ns'] <= 100_000_000
-                       for read in (feedback, leader_interval))):
+        if (now > self.motion.deadline or any(
+                not 0 <= now - read['end']['monotonic_ns'] <= 100_000_000 or
+                not 0 <= read['end']['monotonic_ns'] - read['start']['monotonic_ns'] <= 100_000_000
+                for read in (feedback, leader_interval))):
             raise ValueError('저속 이동 명령 또는 피드백 기한 초과')
 
-    def _handoff(self, request, q, live, end):
-        # The same serial thread owns the hold and validates a new click.
-        offer = self.preview(q, live, self.last_attempt['requested_model_rad'])
-        if not request or request['request_id'] != offer.get('request_id'):
-            return
-        action = self.requested_action(request)
-        self.offer = None
-        if action == 'move':
-            self.motion = AlignmentMotion(self.path, self.last_goal_rad, live, end,
-                                          binding=self._offered_binding, measured=q)
-        else:
-            self.alignment_end_ns = end
-            self.motion = self._offered_binding = None
-            self.active = True
+    def _handoff(self, tick_begin):
+        # Still on the serial owner. Keep the last encoded goal for the first
+        # following step, with no new offer or write on this transition tick.
+        motion = self.motion
+        for device in (self.leader, self.follower):
+            device._check_identity(hardware=True)
+        _require_active_bus(self.follower.bus)
+        if self.leader.bus.sync_read('Torque_Enable', normalize=False) != dict.fromkeys(JOINTS, 0):
+            raise ValueError('Leader Torque changed before following')
+        live, _, _, leader_interval = self._target()
+        _, feedback, measured = self.feedback()
+        _check_feedback(self.follower, self.follower.last_raw, measured,
+                        self.last_activation['state']['bounds_rad'], self.max_joint_delta_rad, teleop_bounds=self.bounds)
+        motion.check_measured(measured)
+        dt = (feedback['end']['monotonic_ns'] - motion.sample_ns) / 1e9
+        if (not 0 <= dt <= .2 or np.any(abs(measured - motion.end) > self.path.settled_error)
+                or np.any(abs(measured - motion.sample) > motion.quantum + self.path.settled_speed * dt)):
+            raise ValueError('자동 추종 전 Follower 정착 이탈')
+        if self._far(measured, live) or self._far(motion.end, live):
+            raise ValueError('정렬 중 Leader 자세가 크게 변경되었습니다. 정지 확인 후 다시 시작하세요.')
+        self.check_view()
+        self._verify_path(motion.start, motion.end)
+        if motion.binding != self._binding() or time.monotonic_ns() - tick_begin > 200_000_000:
+            raise ValueError('자동 추종 전 장치·보정 변경 또는 제어 기한 초과')
+        self._alignment_deadline(feedback, leader_interval)
+        self.alignment_end_ns = time.monotonic_ns()
+        self.motion = self._offered_binding = None
+        self.active = True
 
-    def _tick(self, *, retried, request=None):
+    def _tick(self, *, retried):
         if not self.active and not self.motion:
             raise DeviceError('teleoperation', 'Teleoperation start command is required', effect='not_applied')
         send_attempted = False
@@ -594,10 +623,8 @@ class Teleoperation:
             step_bounds = self._step_bounds(q)
             aligning = self.motion is not None
             if aligning:
-                if request:
-                    self.leader._check_identity(hardware=True)
-                    self.follower._check_identity(hardware=True)
-                target, command, details, leader_interval, live = self._alignment_target(q, feedback, step_bounds)
+                target, command, details, leader_interval = self._alignment_target(q, feedback, step_bounds)
+                self._verify_path(self.motion.start, self.motion.end)
             else:
                 target, command, details, leader_interval = self._target(step_bounds=step_bounds)
             raw = {self.follower.bus.motors[n].id: command[n] for n in JOINTS}
@@ -664,7 +691,7 @@ class Teleoperation:
                 self.check_view()
                 self._alignment_deadline(feedback, leader_interval)
                 if self.motion.settled:
-                    self._handoff(request, q, live, end)
+                    self._handoff(now)
                 return None  # never a control record, including the handoff tick
             self.sequence += 1
             return dict(

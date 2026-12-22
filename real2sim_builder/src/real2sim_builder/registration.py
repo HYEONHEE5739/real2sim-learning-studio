@@ -92,7 +92,7 @@ def native_profiles(package, options, image_records):
     return profiles,readiness
 
 
-def register_export(project,package_path,*,source_project_id=None,project_update=None):
+def register_export(project,package_path,*,source_project_id=None,project_update=None,just_published=False):
     project.require_writable();root=Path(package_path).resolve();package=verify_package(root)
     with exclusive(project):
         info=read(project.root/'project.yaml');original=info.get('execution_packages',[])
@@ -103,6 +103,10 @@ def register_export(project,package_path,*,source_project_id=None,project_update
             _verify_calibration_selection(project, project_update, package)
             info.update(project_update)
         rows=project.existing_package_records(original)
+        if just_published:
+            # The exclusive rename proved that this path was free. Any row at
+            # the same path describes an older package removed outside Studio.
+            rows = [entry for entry in rows if (project.root/entry['path']).resolve() != root]
         existing=None
         for entry in rows:
             same_path=(project.root/entry['path']).resolve()==root
@@ -130,8 +134,6 @@ def register_export(project,package_path,*,source_project_id=None,project_update
             row={'path':root.relative_to(project.root).as_posix()if root.is_relative_to(project.root)else str(root),'scene_id':package.identity.scene_id,'revision':package.identity.revision,
                  'manifest_sha256':package.identity.manifest_sha256,'source_project_id':source_project_id or project.info['id'],'engine_config':settings}
             row.update(engine_profiles=profiles,execution_readiness=read(root/'scene.json')['validation']['native_readiness'])
-            if existing is not None and 'previous_path' in existing:
-                row['previous_path'] = existing['previous_path']
             if existing is None:
                 rows.append(row)
             elif existing!=row:

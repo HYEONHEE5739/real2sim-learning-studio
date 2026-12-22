@@ -32,27 +32,6 @@ def _freeze(v):
     if isinstance(v,(list,tuple)):return tuple(_freeze(x) for x in v)
     return v
 
-def workflow_sources(files):
-    from importlib.util import find_spec
-    roots=[]
-    for name in ('robot_learning_workbench','real2sim_builder','scene_contract'):
-        try:
-            spec=find_spec(name)
-        except ModuleNotFoundError as error:
-            if name!='real2sim_builder' or error.name!=name:
-                raise
-            continue
-        if spec is not None:
-            roots.append(Path(spec.origin).parent)
-    result={}
-    for filename,digest in files.items():
-        path=Path(filename).resolve()
-        root=next((root for root in roots if path.is_relative_to(root)),None)
-        if root is None:raise ValueError('Execution source outside installed packages: '+str(path))
-        result[path.relative_to(root.parent).as_posix()]=digest
-    return result
-
-
 def _plain(v):
     if isinstance(v,Mapping):return {k:_plain(x) for k,x in v.items()}
     if is_dataclass(v):return {f.name:_plain(getattr(v,f.name)) for f in fields(v)}
@@ -161,7 +140,7 @@ STAGE_SPECS = MappingProxyType({
         {'project', 'scene', 'engine_config', 'device_profile', 'calibration_profile', 'camera_config', 'robot_model'},
         {'device_source'},
         optional_inputs={'source_robot_model', 'leader_device_profile', 'leader_calibration_profile',
-                         'effective_calibration', 'device_effective_calibration', 'configuration',
+                         'effective_calibration', 'device_effective_calibration',
                          'calibration_configuration', 'p2_configuration'},
         optional_execution={'sync_mode', 'device_effective_enabled'}, native_mode='pose', sdk_calibration='session',
     ),
@@ -416,7 +395,7 @@ def _validate(data,path):
         if 'p2_configuration' in inputs and 'calibration_configuration' not in inputs:
             _fail('inputs.p2_configuration','먼저 관절 보정본을 직접 선택하세요.',path)
         if {'calibration_configuration','p2_configuration'} & inputs.keys():
-            if {'configuration','effective_calibration','device_effective_calibration','source_dataset'} & inputs.keys():
+            if {'effective_calibration','device_effective_calibration','source_dataset'} & inputs.keys():
                 _fail('inputs','보정 선택과 이전 방식 보정 또는 기록 재생을 함께 사용할 수 없습니다.',path)
             if 'p2_configuration' in inputs and isinstance(data['execution'],dict) and data['execution'].get('device_effective_enabled') is False:
                 _fail('inputs.p2_configuration','오차 보정 끄기 또는 보정본 선택 중 하나만 지정하세요.',path)
@@ -489,11 +468,6 @@ def _validate(data,path):
     if stage=='scene_capture'and data['execution']['device_source']!='hardware':_fail('execution.device_source','Scene materials use real observations; use capture_session for mapped memory tests',path)
     if stage=='sdk_calibration' and ('configuration' in data['inputs']) != ('robot_model' in data['inputs']):
         _fail('inputs','Per-joint zeroing requires both configuration and robot_model',path)
-    if stage=='paired_session' and 'configuration' in data['inputs']:
-        if (data.get('engine')!='mujoco' or data['execution'].get('device_source')!='hardware'
-                or set(data['inputs']) & {'leader_device_profile','effective_calibration','device_effective_calibration'}
-                or set(data['execution']) != {'device_source'}):
-            _fail('inputs','Sim / Real 오차 보정에는 보정 전 관측 전용 MuJoCo Follower가 필요합니다.',path)
     if stage=='sdk_calibration'and data['execution']['confirm_on_site']is not True:_fail('execution.confirm_on_site','Explicit on-site calibration approval required',path)
     if count := stage_spec.append_counter:
         opts = data['execution']
@@ -612,12 +586,12 @@ class PreparedRun:
         return {k:_plain(getattr(self,k)) for k in ('recipe_sha256','stage','engine','resolved_inputs','scene_identity','object_order','function_bindings','effective_settings','code_identity','output_path','pending_checks')}
 
 
+def output_conflict(path):
+    return f'이미 있는 이름입니다 · {path} · 다른 이름을 쓰거나 기존 항목을 이동·삭제하세요.'
+
+
 def _resolve(doc,value):
-    path=(doc.base_dir / Path(value)).resolve()
-    if any(parent.name=='exports' and parent.parts[-4:-2]==('scratch','agent') for parent in path.parents):
-        from real2sim_builder.files import relocated_export_path
-        return relocated_export_path(path).resolve()
-    return path
+    return (doc.base_dir / Path(value)).resolve()
 
 
 def policy_model_path(path: Path|str) -> Path:
@@ -629,15 +603,20 @@ def policy_model_path(path: Path|str) -> Path:
     raise RecipeError('INPUT_INVALID','inputs.policy','Select an official Model folder with config.json, model.safetensors and processors, a Workbench checkpoint root with workbench-checkpoint.json/pretrained_model/, or its pretrained_model/ folder. Training Resume also requires training_state/.')
 
 
-def _artifact(path):
-    from .data.native import file_sha256
+def _artifact(path, *, recursive=True):
+    from .data.io_primitives import file_sha256
     if not path.exists():_fail('inputs',f'missing {path}',code='INPUT_MISSING')
     entries={}
-    paths=[path] if path.is_file() else sorted(path.rglob('*'))
+    single = path.is_file()
+    summary = path/'execution.log'
+    paths=[path] if single else sorted(path.rglob('*') if recursive else path.iterdir())
     for file in paths:
+        # The optional run summary belongs to the local UI, not the payload.
+        if file == summary:
+            continue
         if file.is_symlink() and not file.is_file():_fail('inputs',f'directory/broken symlink requires explicit resolution: {file}',code='INPUT_INVALID')
-        if file.is_file():entries[file.name if path.is_file() else file.relative_to(path).as_posix()]=file_sha256(file)
-    return {'path':str(path),'kind':'file' if path.is_file() else 'directory','identity':_sha(_bytes(entries)),'files':entries}
+        if file.is_file():entries[file.name if single else file.relative_to(path).as_posix()]=file_sha256(file)
+    return {'path':str(path),'kind':'file' if single else 'directory','identity':_sha(_bytes(entries)),'files':entries}
 
 
 def _scene_project_binding(project, revision, *, source):
@@ -785,7 +764,8 @@ def prepare_recipe(doc,*,scene=None,tasks=None,inputs=None):
                 or placement.name != 'placement.surface_random_xy'
                 or placement.params.frame != current['frame'] or placement.params.bounds_m is None):
             _fail('execution.target_feedback', '검증된 Annotation과 같은 물체·프레임의 Random Area가 필요합니다.', doc.path)
-    output=_resolve(doc,spec.output['directory'])
+    destination=doc.base_dir/spec.output['directory']
+    output=destination.resolve()
     if spec.stage=='train':
         config=documents['training_config']
         if bool(config.get('resume',False))!=(spec.execution['mode']=='resume'):_fail('inputs.training_config.resume','differs from saved mode',doc.path,code='INPUT_CONFLICT')
@@ -804,15 +784,8 @@ def prepare_recipe(doc,*,scene=None,tasks=None,inputs=None):
         if previous.kind!='native' or previous.execution.get('stage')!=spec.stage or previous.execution.get('engine')!=engine:_fail('output.directory','Matching native stage/engine required for append',doc.path,code='RESUME_INCOMPATIBLE')
         generation = result_generation(doc, 'append_dataset', output)
         resolved['append_dataset']=_freeze({'kind':'native_dataset','path':str(output),'identity':_plain(previous.identity), **generation})
-    elif output.exists():
-        reason=f'출력 폴더가 이미 존재합니다: {output}. 새 경로를 선택하거나, 이전 실행이 끝난 뒤 결과 폴더를 이동·삭제하면 같은 이름으로 다시 실행할 수 있습니다.'
-        index = 1
-        while (candidate := output.with_name(f'{output.name}_{index:03d}')).exists() or candidate.is_symlink():
-            index += 1
-        reason += f' 새 이름 제안 · {candidate.name}'
-        if spec.stage in ('source','datagen'):reason+=' resume: true는 동일 계약의 기존 Dataset에 추가 수집할 때만 사용합니다.'
-        elif spec.stage=='train':reason+=' 공식 Trainer Resume에는 별도로 검증된 출력 정책이 필요합니다.'
-        _fail('output.directory',reason,doc.path,code='OUTPUT_EXISTS')
+    elif os.path.lexists(destination):
+        _fail('output.directory',output_conflict(destination),doc.path,code='OUTPUT_EXISTS')
     source_files={}
     for entry in resolved.values():
         rows=entry if isinstance(entry,tuple) else (entry,)
@@ -829,117 +802,6 @@ def prepare_recipe(doc,*,scene=None,tasks=None,inputs=None):
         used.update(Path(inspect.getsourcefile(tasks.validators[b.name])).resolve()for b in bindings.values()if b.name in tasks.validators)
         used.update(Path(inspect.getsourcefile(tasks.functions[b.name].params_type)).resolve()for b in bindings.values())
         source_files={name:digest for name,digest in tasks.source_sha256.items()if Path(name).resolve()in used}
-    code_names=['recipe.py','recipe_inputs.py','results.py','run.py','ipc.py','preview.py','cli.py']
-
-    if engine in ('mujoco','isaac') and stage_spec.native_mode == 'physics':
-        code_names.extend(('engines/common.py', 'data/workflow_migration.py', 'data/_legacy_workflow_pins.py'))
-        runner_file = stage_spec.runner.split('.')[-2]
-        code_names += ['engines/'+engine+'/'+name+'.py' for name in ('source','model','state','control',runner_file)]
-        if spec.stage=='simulation_evaluation':code_names += ['engines/'+engine+'/evaluation.py']
-        if engine=='isaac':code_names += ['engines/isaac/env_cfg.py','engines/isaac/mdp.py']
-        if engine=='mujoco':code_names += ['engines/mujoco/rendering.py']
-        code_names += ['data/native.py','data/video.py','data/recording.py','data/publication.py','commands.py','tasks/evaluation.py','robot/calibration.py','robot/devices.py','robot/configuration.py','robot/control.py']
-        code_names += ['tasks/execution.py','tasks/registry.py','tasks/placement.py','tasks/geometry2d.py']
-        if engine=='isaac'and spec.stage in('datagen','simulation_evaluation'):code_names+=['engines/isaac/annotation.py']
-        if spec.stage in('datagen','simulation_evaluation')or engine=='isaac':code_names+=['generation/mimic.py']
-        if spec.stage=='simulation_evaluation':code_names += ['learning/policy.py','learning/smol_compat.py']
-    if spec.stage in ('convert','merge'):code_names += ['data/lerobot.py','data/native.py','data/curation.py','data/recording.py','robot/calibration.py']
-    if spec.stage in ('train','offline_validation'):code_names += ['learning/train.py','learning/policy.py','learning/validate.py','learning/smol_compat.py','data/lerobot.py','data/recording.py','robot/calibration.py']
-    if spec.stage in ('hub_download','hub_upload'):code_names += ['learning/hub.py','learning/train.py']
-    if spec.stage in ('capture','precision_calibration','real_evaluation','real_sim','teleoperation'):code_names += ['robot/teleoperation.py','robot/live.py','robot/offline.py','robot/configuration.py','robot/control.py','robot/calibration.py','robot/capture.py','robot/devices.py','learning/policy.py','learning/smol_compat.py']
-    if spec.stage=='capture_session':code_names += ['robot/session.py','robot/supervised.py','robot/pairs.py','robot/snapshots.py','robot/session_devices.py','robot/telemetry.py','robot/configuration.py','robot/control.py','robot/calibration.py','robot/capture.py','robot/devices.py']
-    if spec.stage in('scene_capture','sdk_calibration'):code_names+=['robot/scene_observation.py','robot/sdk_calibration.py','robot/registration.py','robot/devices.py','robot/offline.py','robot/snapshots.py']
-    if spec.stage in('capture_session','paired_session'):code_names+=['robot/teleop_loop.py','robot/session_loop.py']
-    if spec.stage=='capture_session':code_names+=['robot/registration.py']
-    if spec.stage=='paired_session':code_names+=['robot/real_sim.py','robot/scene_render.py','robot/render_transport.py','robot/render_worker.py','robot/session_devices.py','robot/configuration.py','robot/calibration.py','robot/devices.py','robot/registration.py','robot/capture.py','robot/snapshots.py','robot/pairs.py','robot/supervised.py','robot/control.py','robot/telemetry.py','engines/mujoco/model.py','engines/mujoco/state.py','engines/isaac/env_cfg.py','engines/isaac/state.py','engines/isaac/mdp.py','data/video.py']
-    if stage_spec.scene_binding:code_names+=['scene_preparation.py']
-    if spec.stage=='source':code_names+=['robot/registration.py','robot/capture.py']
-    if spec.stage=='real_evaluation':
-        code_names.extend(('robot/supervised.py', 'robot/session_loop.py', 'data/recording.py',
-                           'data/real_evaluation.py', 'data/native.py', 'data/video.py'))
-    if 'device_effective_calibration' in resolved and spec.stage in ('source', 'real_evaluation'):
-        code_names.append('robot/effective_profile.py')
-    measuring = spec.stage == 'sdk_calibration' and 'configuration' in spec.inputs
-    if measuring:
-        code_names+=['robot/calibration.py','data/native.py']
-    recording_calibration = spec.stage == 'paired_session' and 'configuration' in spec.inputs
-    if recording_calibration or 'calibration_set' in resolved:
-        code_names.extend(('robot/sdk_calibration.py', 'robot/registration.py'))
-    if 'calibration_configuration' in resolved and spec.stage!='paired_session':
-        code_names.extend(('robot/scene_render.py','robot/p2_video.py'))
-    if spec.stage=='paired_session':code_names+=['engines/mujoco/rendering.py','robot/pose_render.py','robot/p2_video.py']
-    if stage_spec.decision_role:
-        code_names.append('attempt_progress.py')
-    code_root = Path(__file__).parent
-    if spec.stage == 'datagen':
-        code_names.extend(path.relative_to(code_root).as_posix()
-                          for path in sorted((code_root / 'generation/reference').glob('*.py')))
-    if any(name in code_names for name in ('data/native.py', 'data/video.py', 'data/lerobot.py')):
-        code_names.append('data/io_primitives.py')
-    if 'data/lerobot.py' in code_names:
-        code_names.extend(('data/control_contract.py', 'data/lineage.py', 'data/publication.py'))
-    if spec.stage in ('convert', 'merge'):
-        code_names.extend(('data/episode_arrays.py', 'data/video_io.py'))
-    if spec.stage == 'datagen':
-        code_names.append('data/lineage.py')
-    code_files={str(p):_sha(p.read_bytes()) for name in dict.fromkeys(code_names) if (p:=code_root/name).is_file()}
-    # Pin the implementations behind the compatibility imports as well.
-    from scene_contract import atomic
-    contract_root = Path(atomic.__file__).parent
-    shared_names = ['atomic.py']
-    if measuring:
-        shared_names.append('naming.py')
-    if measuring or recording_calibration or 'calibration_set' in resolved:
-        shared_names.extend(('calibration_set.py', 'so101.py', 'effective_calibration.py'))
-    if 'robot/calibration.py' in code_names:
-        shared_names.append('so101.py')
-    if 'robot/control.py' in code_names:
-        shared_names.append('joint_targets.py')
-    if 'robot/effective_profile.py' in code_names or spec.stage == 'paired_session':
-        shared_names.extend(('so101.py', 'effective_calibration.py'))
-    for name in dict.fromkeys(shared_names):
-        p = contract_root / name
-        code_files[str(p)] = _sha(p.read_bytes())
-    builder_names = []
-    if measuring:
-        builder_names.append('files.py')
-    if engine == 'mujoco' and spec.stage == 'annotation':
-        builder_names.append('native_mujoco/replay.py')
-    if 'engines/mujoco/model.py' in code_names:
-        builder_names.extend(('native_mujoco/model.py', 'native_mujoco/state.py',
-                              'native_mujoco/control.py', 'exporters/mjcf_articulation.py',
-                              'mujoco_renderer.py'))
-    if 'engines/isaac/env_cfg.py' in code_names:
-        builder_names.append('native_isaac.py')
-    if 'robot/registration.py' in code_names:
-        builder_names.append('project.py')
-    if 'robot/effective_profile.py' in code_names or spec.stage == 'paired_session':
-        builder_names.append('device_calibration.py')
-    if 'calibration_configuration' in resolved:
-        builder_names.append('export.py')
-    if builder_names:
-        from importlib.util import find_spec
-
-        builder_spec = find_spec('real2sim_builder')
-        if builder_spec is not None:
-            builder_root = Path(builder_spec.origin).parent
-            for name in builder_names:
-                p = builder_root / name
-                code_files[str(p)] = _sha(p.read_bytes())
-    if stage_spec.requires_engine:
-        from scene_contract import objects as object_membership
-        p=Path(object_membership.__file__);code_files[str(p)]=_sha(p.read_bytes())
-    if stage_spec.decision_role:
-        from scene_contract import container_geometry
-        p = Path(container_geometry.__file__)
-        code_files[str(p)] = _sha(p.read_bytes())
-    if spec.stage in ('capture','real_sim','real_evaluation','scene_capture','capture_session','paired_session') and spec.execution.get('purpose') != 'manual':
-        from .robot.offline import capture_reader
-        capture=capture_reader()
-        builder_names=('capture.py','files.py','scene.py','project.py','candidate.py','evidence.py','rendering.py','mujoco_renderer.py','blender_worker.py','validation.py','calibration/geometry.py','exporters/usd.py','exporters/mjcf.py')
-        if spec.stage in ('paired_session','real_evaluation'):builder_names+=('cameras.py',)
-        for name in builder_names:
-            p=Path(capture.__file__).parent/name;code_files[str(p)]=_sha(p.read_bytes())
     runtime_execution=_plain(spec.execution)
     if stage_spec.dataset_format == 'replay' and dataset is not None and dataset.execution.get('single_task'):
         runtime_execution['single_task']=dataset.execution['single_task']
@@ -957,7 +819,7 @@ def prepare_recipe(doc,*,scene=None,tasks=None,inputs=None):
                 validate_source_ranges(dataset)
         except ValueError as exc:
             _fail('inputs.dataset' if spec.stage!='source' else 'execution.num_envs',str(exc),doc.path)
-    effective={'execution':runtime_execution,'task_modules_sha256':source_files,'code_files':code_files}
+    effective={'execution':runtime_execution,'task_modules_sha256':source_files}
     if stage_spec.native_mode == 'physics':
         from .data.native import task_object_ids
         explicit_targets=any('task_object'in obj for obj in spec.objects.values())
@@ -973,7 +835,9 @@ def prepare_recipe(doc,*,scene=None,tasks=None,inputs=None):
     if spec.stage=='train':pending.append('official_training_validation')
     if 'policy' in spec.inputs:pending.append('official_policy_processor_validation')
     if any(k in spec.inputs for k in ('device_profile','camera_config','calibration_profile')):pending.append('device_calibration_validation')
-    code=_sha(_bytes({'task_sources':sorted(set(source_files.values())),'core_sources':workflow_sources(code_files)}))
+    # Source layout is not part of the data format. Pin only task callbacks in use.
+    from .data.native import WORKFLOW_CONTRACT_VERSION
+    code = _sha(_bytes([WORKFLOW_CONTRACT_VERSION, sorted(set(source_files.values()))]))
     return PreparedRun(doc.sha256,spec.stage,engine,_freeze(resolved),_freeze(_plain(scene.identity)) if scene else None,order,bindings,_freeze(effective),code,output,tuple(pending),_freeze(documents),scene,tasks)
 
 
@@ -993,10 +857,12 @@ def verify_prepared_inputs(prepared):
                         raise ValueError('준비 이후 보정본이 변경되었습니다.')
                 if field in RESULT_INPUTS:
                     from .results import verify_result_input
-                    generation = verify_result_input(entry['path'], allow_reused='output_generation' in entry)
+                    generation = verify_result_input(entry['path'])
                     if generation != entry.get('output_generation'):
                         raise ValueError('실행 결과 세대가 변경되었습니다. 입력을 다시 선택하세요.')
-                if entry['kind']=='scene':load_scene(Path(entry['path']),expected=SceneIdentity(**entry['identity']),check_evidence=False)
+                if entry['kind'] == 'scene':
+                    load_scene(Path(entry['path']), expected=SceneIdentity(**entry['identity']),
+                               check_evidence=False, check_payloads=prepared.stage in ('real_evaluation', 'paired_session'))
                 elif entry['kind']=='native_dataset':
                     load_catalog(entry['path'],expected=DatasetIdentity(**entry['identity']))
                 elif entry['kind']=='lerobot_dataset':
@@ -1009,5 +875,5 @@ def verify_prepared_inputs(prepared):
                 elif _artifact(Path(entry['path']))['identity']!=entry['identity']:raise ValueError('file bytes changed')
             except (ValueError,OSError,KeyError,TypeError) as exc:
                 raise RecipeError('INPUT_CHANGED', 'inputs.'+field, f'{exc} · {entry["path"]}') from exc
-    for path,digest in {**prepared.effective_settings['task_modules_sha256'],**prepared.effective_settings['code_files']}.items():
+    for path,digest in prepared.effective_settings['task_modules_sha256'].items():
         if _sha(Path(path).read_bytes())!=digest:_fail('functions','Task code changed',code='INPUT_CHANGED')

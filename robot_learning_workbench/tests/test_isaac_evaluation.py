@@ -107,7 +107,7 @@ def prepared_evaluation(tmp_path, *, envs=None):
     if envs is not None:
         spec['execution'].update(env_num=envs, episodes=2)
     from checkpoint_fixture import official_checkpoint
-    spec['inputs']['policy']=str(official_checkpoint(Path(spec['inputs']['policy'])))
+    spec['inputs']['policy']=str(official_checkpoint())
     p=tmp_path/'evaluation.yaml';p.write_text(yaml.safe_dump(spec,sort_keys=False))
     return prepare_recipe(read_recipe(p),tasks=load_registry(('robot_learning_workbench.tasks.pick_place','robot_learning_workbench.tasks.placement')))
 

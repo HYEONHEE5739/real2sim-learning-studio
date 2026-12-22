@@ -6,7 +6,7 @@ They never manufacture a command or bypass Project.control's actual writer.
 import pytest
 
 from real2sim_builder import project as module
-from real2sim_builder.candidate import exclusive
+from real2sim_builder.candidate import exclusive, project_busy
 from real2sim_builder.project import Project
 
 
@@ -48,12 +48,13 @@ def test_pause_resume_stop_remain_available_while_worker_owns_project_lock(tmp_p
         project.control('resume')
     monkeypatch.setattr(module.time,'sleep',resume)
     with exclusive(project):
-        assert(project.root/'working/run.lock').is_file()
+        assert project_busy(project)
         project.control('pause');project.checkpoint()
         assert project.state['status']=='RUNNING'
         project.control('stop')
         with pytest.raises(InterruptedError):project.checkpoint()
-    assert not(project.root/'working/run.lock').exists()
+    assert not project_busy(project)
+    assert not (project.root/'history.jsonl').exists()
 
 
 def test_normal_and_repeated_control_commands_do_not_corrupt_project_or_replay(tmp_path):

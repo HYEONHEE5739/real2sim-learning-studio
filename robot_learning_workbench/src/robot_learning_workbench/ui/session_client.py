@@ -17,11 +17,13 @@ class SessionClient(QObject):
     def __init__(self,python,modules,parent=None):
         super().__init__(parent);self.modules=str(modules);self.handle=None;self.busy=False;self.running=False;self.phase=None;self.cursor=0;self.generations={};self.heartbeat=0;self.cancel_requested=False
         self.exit_pending=None
+        self.started_handle = None
         self.pending_start = None
         self.pair_frames = {}
         self.exit_deadline=0
         self.stop_kind=None
         self.startup_times_ns={}
+        self.generated_recipe = None
         self.job=BackendJob(python,self);self.job.finished.connect(self.done);self.job.log.connect(self.log)
         self.timer=QTimer(self);self.timer.setInterval(80);self.timer.timeout.connect(self.poll)
     def active(self):return self.busy or self.running
@@ -31,6 +33,13 @@ class SessionClient(QObject):
         self.timer.stop()
         self.handle = self.pending_start = None
         self.pair_frames.clear()
+
+    def session_recipe(self, directory, prefix, recipe):
+        from .paths import save_session_recipe
+
+        path = save_session_recipe(directory, prefix, recipe)
+        self.generated_recipe = path, path.stat()
+        return path
 
     def connect_session(self,path):
         self._begin_connection()
@@ -62,6 +71,7 @@ class SessionClient(QObject):
         elif self.phase=='start':
             self.startup_times_ns['worker_spawn_received']=time.monotonic_ns()
             self.progress.emit({'client_startup_times_ns':dict(self.startup_times_ns)})
+            self.started_handle=result
             self.handle=result;self.running=True;self.cursor=0;self.generations.clear();self.heartbeat=0;self.exit_pending=None
             self.timer.start(80)
             if self.cancel_requested:
@@ -107,19 +117,17 @@ class SessionClient(QObject):
             label, enabled = '연결 중…', False
         if connected and self.running and not self.cancel_requested:
             if progress.get('teleop_active'):
-                label = 'Teleop 활성'
-            elif state == 'ALIGNING' and not offer:
+                label, enabled = 'Teleop 활성', False
+            elif state == 'ALIGNING':
                 label, enabled = '이동 중 · 정지', True
             elif offer.get('action') == 'blocked':
                 label = '구동 차단'
-            elif token and state in ('OBSERVING', 'ALIGNING') and progress.get('teleoperation_available'):
+            elif token and state == 'OBSERVING' and progress.get('teleoperation_available'):
                 enabled = token != self.pending_start
                 if not enabled:
                     label = '요청 확인 중…'
-                elif offer['action'] == 'move':
-                    label = 'Leader 위치로 천천히 이동'
                 else:
-                    label = '이동 완료 · Teleop 시작' if state == 'ALIGNING' else 'Teleop 시작'
+                    label = 'Teleop 시작'
             else:
                 label = '연결됨'
         if button.isDown() and (button.text() != label or button.property('teleopRequest') != token):
@@ -133,13 +141,21 @@ class SessionClient(QObject):
         if not button.isEnabled() or not button.isVisible() or self.cancel_requested:
             return
         offer = progress.get('teleop_offer') or {}
-        if progress.get('session_state') == 'ALIGNING' and not offer:
+        if progress.get('session_state') == 'ALIGNING':
             self.send('teleop_stop')
-        elif token := offer.get('request_id'):
+        elif progress.get('session_state') == 'OBSERVING' and (token := offer.get('request_id')):
             if token != self.pending_start:
                 self.send('teleop_start', dict(request_id=token, requested_ns=time.monotonic_ns()))
                 self.pending_start = token
                 button.setEnabled(False)
+
+    def compact_terminal(self, handle):
+        if handle is self.started_handle and handle.get('output_path'):
+            from ..run_archive import compact_run
+            owned, self.generated_recipe = self.generated_recipe, None
+            if compact_run(handle, self.cursor, generated_recipe=owned):
+                handle['archived'] = True
+            self.started_handle = None
 
     def poll(self):
         if self.busy:
@@ -157,6 +173,8 @@ class SessionClient(QObject):
                     self.exit_pending=None
                     self.timer.stop()
                     if observed.process_error:self.error.emit('작업 '+observed.status+' · '+observed.process_error['message'])
+                    if observed.exit_code is not None and self.cursor >= observed.last_event_seq:
+                        self.compact_terminal(handle)
                 return
             status=observed.status
             if status in('completed','failed','cancelled','unknown'):
@@ -165,10 +183,8 @@ class SessionClient(QObject):
                 try:
                     while self.read_events():pass
                 except (OSError, ValueError, KeyError, TypeError) as error:
+                    self.started_handle=None
                     self.log.emit('최종 이벤트 조회 실패 · '+str(error))
-                if status=='unknown':
-                    import shutil
-                    shutil.rmtree(Path(self.handle['run_dir'])/'preview',ignore_errors=True)
                 if exit_record_pending(self.handle['run_dir'], observed):
                     self.exit_pending=self.handle['run_dir']
                     self.exit_deadline=time.monotonic()+5
@@ -177,6 +193,10 @@ class SessionClient(QObject):
                     self.timer.stop()
                 self.terminal.emit(status)
                 if observed.process_error:self.error.emit('작업 '+status+' · '+observed.process_error['message'])
+                # Terminal slots consume the saved Recipe and ACKs before cleanup.
+                if (status != 'unknown' and observed.exit_code is not None
+                        and self.cursor >= observed.last_event_seq):
+                    self.compact_terminal(handle)
                 return
             now=time.monotonic_ns()
             if self.stage in('scene_capture','capture_session','paired_session')and now-self.heartbeat>400_000_000:

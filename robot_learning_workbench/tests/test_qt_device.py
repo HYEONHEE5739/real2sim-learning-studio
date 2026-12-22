@@ -188,9 +188,9 @@ from robot_learning_workbench.ui.session_page import CapturePage
 app=QApplication([])
 workspace=Path(sys.argv[1])
 page=CapturePage(sys.executable, 'modules', workspace)
-project=execute('session_new_project', {'directory':str(workspace/'scenes'), 'name':'Initial'})
-page.project_result({'ok':True, 'result':project})
 initial=workspace/'devices/so-101-device/capture.yaml'
+project=execute('session_new_project', {'directory':str(workspace/'scenes'), 'name':'Initial', 'configuration':str(initial)})
+page.project_result({'ok':True, 'result':project})
 other=workspace/'devices/other-device/capture.yaml'
 assert page.settings.saved_recipe == initial
 before={p:p.read_bytes() for p in (workspace/'devices').glob('*/*') if p.is_file()}
@@ -760,3 +760,23 @@ p.client.running=False
 w.close()
 app.processEvents()
 ''',tmp_path)
+
+
+def test_new_advanced_device_cannot_claim_a_taken_name(tmp_path):
+    from robot_learning_workbench.robot.registration import save_configuration
+
+    folder = tmp_path/'devices'/'robot-a'
+    folder.mkdir(parents=True)
+    for _ in range(2):
+        try:
+            save_configuration(tmp_path, 'Robot A', {'stage': 'scene_capture'})
+        except ValueError as error:
+            assert '이미' in str(error)
+        else:
+            raise AssertionError('Silently changed an explicit device name')
+        assert list(folder.parent.iterdir()) == [folder]
+        if folder.is_dir():
+            folder.rmdir()
+            folder.touch()
+    folder.unlink()
+    assert save_configuration(tmp_path, 'Robot A', {'stage': 'scene_capture'}) == folder/'capture.yaml'

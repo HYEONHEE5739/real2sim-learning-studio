@@ -1,7 +1,6 @@
 """Builder Project lifecycle and public authoring API; role modules own algorithms."""
 from pathlib import Path
 import fcntl
-import json
 import os
 import re
 import shutil
@@ -31,7 +30,7 @@ from .scene import (
     SOURCES,
     ROLES,
 )
-from .files import digest, read, write, sha, path_missing
+from .files import catalog_mapping, digest, read, write, sha, path_missing
 from .evidence import (
     copy_input,
     add_image,
@@ -76,13 +75,12 @@ class Project:
 
     def __init__(self, root, *, read_only=None):
         self.root = Path(root).resolve()
-        from scene_contract.naming import check_storage_available
-        check_storage_available(self.root.parent.parent)
         self.info = read(self.root / 'project.yaml')
         if not isinstance(self.info, dict) or self.info.get('schema') != 'real2sim.project/1':
             raise ValueError('Expected an existing real2sim.project/1 project')
-        marker = self.root / 'working/owner.json'
-        owned = marker.is_file() and read(marker) == {'schema':'real2sim.builder-owner/1','project_id':self.info['id']}
+        state = self.root / 'working/state.json'
+        owned = (not state.is_symlink() and bool(self.info.get('id'))
+                 and catalog_mapping(state).get('project_id') == self.info['id'])
         if read_only is False and not owned:
             raise PermissionError('Unmarked source projects are read-only; clone_project into a new workspace first')
         self.read_only = not owned if read_only is None else bool(read_only)
@@ -95,15 +93,17 @@ class Project:
     def create(cls, projects, name):
         if not name.strip():
             raise ValueError('Scene name required')
-        from scene_contract.naming import reserve_directory
-        root=reserve_directory(projects,name)
+        from scene_contract.naming import readable_name
+        root = Path(projects) / readable_name(name)
+        try:
+            root.mkdir(parents=True)
+        except FileExistsError as exc:
+            raise FileExistsError(f'이미 있는 이름입니다. 다른 Scene 이름을 입력하세요 · {root}') from exc
         project_id='project_'+uuid.uuid4().hex
-        for child in ('input', 'input/assets', 'working', 'scratch', 'exports'):
-            (root / child).mkdir()
         write(root / 'project.yaml', {'schema': 'real2sim.project/1', 'id': project_id, 'name': name, 'created_at': time.time()})
         write(root / 'input/evidence.yaml', {'images': [], 'videos': [], 'landmarks': [], 'masks': [], 'motions': []})
-        write(root / 'working/state.json', {'status': 'DRAFT', 'stage': None, 'iteration': 0, 'decision': 'CONTINUE', 'metrics': {}, 'needs': []})
-        write(root/'working/owner.json', {'schema':'real2sim.builder-owner/1','project_id':project_id})
+        write(root / 'working/state.json', {'project_id': project_id, 'status': 'DRAFT', 'stage': None,
+                                            'iteration': 0, 'decision': 'CONTINUE', 'metrics': {}, 'needs': []})
         return cls(root)
 
     @property
@@ -213,8 +213,6 @@ class Project:
         if state['status'] not in STATUSES:
             raise ValueError('Invalid run status')
         write(self.root / 'working/state.json', state)
-        with (self.root / 'history.jsonl').open('a') as stream:
-            stream.write(json.dumps(state, allow_nan=False) + '\n')
         return state
 
     def control(self, command):
@@ -331,7 +329,8 @@ def bound_configuration(project,workspace):
 def clone_project(source, destination):
     """Copy an existing authoring project to a new owned workspace, never edit it."""
     original=Project(source,read_only=True)
-    from .candidate import _legacy_owner_active
+    if Path(destination).is_symlink():
+        raise FileExistsError(destination)
     destination=Path(destination).resolve()
     if destination.is_relative_to(original.root) or original.root.is_relative_to(destination):
         raise ValueError('Project clone requires a separate output directory')
@@ -345,13 +344,10 @@ def clone_project(source, destination):
             fcntl.flock(fd,fcntl.LOCK_SH|fcntl.LOCK_NB)
         except BlockingIOError as error:
             raise RuntimeError('Source project has an active owner; cannot freeze a clone') from error
-        if _legacy_owner_active(working/'run.lock'):
-            raise RuntimeError('Source project has an unresolved owner; cannot freeze a clone')
         destination.parent.mkdir(parents=True,exist_ok=True)
         shutil.copytree(original.root,temporary,symlinks=False)
-        write(temporary/'working/owner.json',{'schema':'real2sim.builder-owner/1','project_id':original.info['id']})
-        # Working ownership locks are not copied as live process claims.
-        (temporary/'working/run.lock').unlink(missing_ok=True)
+        state = temporary/'working/state.json'
+        write(state, {**read(state), 'project_id': original.info['id']})
         (temporary/'working/control.json').unlink(missing_ok=True)
         if original.workspace!=temporary.parent.parent:
             from .object_assets import publish_object_asset

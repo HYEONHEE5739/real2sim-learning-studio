@@ -75,7 +75,8 @@ def _expert_rollout_fixture(root, monkeypatch, *, expert_round=1, policy_identit
               effective_settings={'execution':opts})
     record = dict(step=20,files={},training_lineage=training_lineage or dict(
         feedback_evaluations=[], feedback_history_status='recorded', input_checkpoint_sha256=None))
-    cfg = n.read_json(ROOT/'docs/evidence/l03-lerobot/input-contracts.json')['mujoco']['execution']
+    from test_dataset_publication import labelled_execution
+    cfg = labelled_execution(None)
     cfg.update(stage='simulation_evaluation', partition='unpartitioned')
     if scene_identity is not None:
         cfg['scene_identity'] = scene_identity
@@ -406,7 +407,7 @@ def prepared_evaluation(tmp_path, *, envs=None):
     if envs is not None:
         spec['execution'].update(env_num=envs, episodes=2)
     from checkpoint_fixture import official_checkpoint
-    spec['inputs']['policy']=str(official_checkpoint(Path(spec['inputs']['policy'])))
+    spec['inputs']['policy']=str(official_checkpoint())
     p=tmp_path/'evaluation.yaml';p.write_text(yaml.safe_dump(spec,sort_keys=False))
     return prepare_recipe(read_recipe(p),tasks=load_registry(('robot_learning_workbench.tasks.pick_place','robot_learning_workbench.tasks.placement')))
 

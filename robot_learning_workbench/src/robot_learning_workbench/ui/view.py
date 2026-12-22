@@ -1,7 +1,7 @@
 """Presentation widgets ported from the original SO101 workflow UI.
 
 CameraView preserves the original implementation; no engine/device ownership.
-Source: soarm101_lab/workflow/view.py (see docs/ui-original-restoration.md).
+Source: soarm101_lab/workflow/view.py.
 """
 from pathlib import Path
 from PyQt6.QtCore import Qt,QPointF,QEvent,pyqtSignal,QTimer,QRectF
@@ -22,10 +22,10 @@ def capture_progress_text(progress):
     prefix = notice + '\n' if notice else ''
     if offer.get('action') == 'blocked':
         return offer['reason']
-    if offer.get('action') == 'move':
-        return prefix + '관절 차이가 커서 Follower가 Leader 위치로 천천히 이동합니다'
     if progress.get('session_state') == 'ALIGNING':
-        return prefix + '현재 자세 유지 중 · 버튼을 누르면 추종을 시작합니다.' if offer else '저속 이동 중 · 캡처와 제어 기록을 중지합니다.'
+        return '저속 이동 중 · 캡처와 제어 기록을 중지합니다.'
+    if offer.get('action') == 'move':
+        return prefix + 'Follower가 Leader 자세로 천천히 이동한 뒤 자동으로 추종합니다'
     if progress.get('purpose') == 'manual':
         return prefix + '직접 관찰 Teleop · 촬영 및 제어 기록 꺼짐'
     if not progress.get('capture_pending'):

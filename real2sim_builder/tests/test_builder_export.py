@@ -159,9 +159,7 @@ def _calibration_parent(tmp_path):
                      calibration=dict(range_min=1000, range_max=3000, drive_mode=0),
                      mode='RANGE_0_100' if name == 'gripper' else 'DEGREES')
         zero = dict(raw=2047, angle_rad=0., joint=name, split='train', calibration_hash='a'*64)
-        refs = [zero, dict(zero, raw=2347, angle_rad=.5)]
-        joints[name] = review_joint(fit_joint(refs, motor, name, [-2., 2.],
-                                               'gripper_zero_angle' if name == 'gripper' else 'angle'))
+        joints[name] = review_joint(fit_joint([zero], motor, name, [-2., 2.], 'encoder_zero'))
     profile = dict(schema=SCHEMA, id='old', role='follower', identity={'id':'test','port':'/dev/example'},
                    joints=joints, urdf_sha256=scene['robot_model']['model_sha256'])
     scene['robot_model']['mapping'] = PrecisionMapper(profile).metadata()
@@ -223,7 +221,7 @@ def test_calibration_revision_is_portable_and_reverified_without_capture(tmp_pat
     assert package.identity == identity and package.identity.revision == dest.name
     assert package.scene['validation']['calibration_set'] == args['calibration_ref']
     assert package.scene['objects'] == verify_package(parent).scene['objects']
-    assert read(dest/'effective_calibration.json') == json.loads(json.dumps(args['effective']))
+    assert read(dest/'real_sim_calibration.json') == json.loads(json.dumps(args['effective']))
     assert project.info['execution_packages'][-1]['manifest_sha256'] == identity.manifest_sha256
     for name, phase in [('follower_mapping','device_observation'), ('follower_command','device_command')]:
         mapper = mapper_from_scene(package, name, role='follower', phase=phase)
@@ -302,6 +300,38 @@ def test_execution_robot_usd_is_packaged_with_its_native_collision_dependencies(
     assert Usd.Stage.Open(str(moved/binding['asset_path'])).GetDefaultPrim()
     assert (moved/binding['asset_path']).read_bytes()==before[robot]
     assert all((tmp_path/'unavailable'/f.name).read_bytes()==data for f,data in before.items())
+
+
+def test_export_name_belongs_to_existing_directory_only(tmp_path):
+    import shutil
+    from real2sim_builder.export import export_revision, ExportError
+    from real2sim_builder.files import write
+    project = project_fixture(tmp_path)
+    output = project.root/'exports'/'demo'
+    output.parent.mkdir(parents=True, exist_ok=True)
+    for kind in ('folder', 'file', 'link'):
+        if kind == 'folder':
+            output.mkdir()
+        elif kind == 'file':
+            output.touch()
+        else:
+            output.symlink_to('missing')
+        with pytest.raises(ExportError, match='이미 있는 이름입니다') as collision:
+            export_revision(project, destination=output, allow_unvalidated=True)
+        assert str(output) in str(collision.value)
+        if kind == 'folder':
+            output.rmdir()
+        else:
+            output.unlink()
+    first = export_revision(project, destination=output, allow_unvalidated=True)
+    shutil.rmtree(output)
+    scene = project.scene
+    scene['name'] = 'A different scene'
+    project.save_scene(scene)
+    write(project.root/'working/validation/report.json', {'passed':False, 'input_signature':project.signature()})
+    second = export_revision(project, destination=output, allow_unvalidated=True)
+    assert first.manifest_sha256 != second.manifest_sha256
+    assert [r['manifest_sha256'] for r in project.info['execution_packages']] == [second.manifest_sha256]
 
 
 def test_failed_export_and_stale_signature_never_publish(tmp_path,monkeypatch):
@@ -463,7 +493,8 @@ e.export_revision(Project(sys.argv[1]),destination=sys.argv[2],allow_unvalidated
         assert verify_package(previous).identity==old_id
         if phase=='before_publish':
             assert not output.exists()
-            with pytest.raises(FileExistsError):export_revision(p,destination=output,allow_unvalidated=True)
+            retried = export_revision(p,destination=output,allow_unvalidated=True)
+            assert verify_package(output).identity == retried
         else:
             assert verify_package(output).identity.revision=='new'
             with pytest.raises(ValueError):export_revision(p,destination=output,allow_unvalidated=True)

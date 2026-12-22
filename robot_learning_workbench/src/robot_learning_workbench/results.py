@@ -1,4 +1,4 @@
-"""Read-only result discovery and explicit reversible moves, keyed by existing worker claims."""
+"""Discover live workers and self-contained results, and support explicit reversible moves."""
 from contextlib import ExitStack
 import ctypes
 import hashlib
@@ -10,8 +10,9 @@ import stat
 import yaml
 
 from .ipc import _atomic, _directory_lock, _identifier, _sync, read_status
-from .recipe import RESULT_INPUTS, _bytes, _parse_recipe, _sha
+from .recipe import output_conflict, RESULT_INPUTS, _bytes, _parse_recipe, _sha
 from .run import _output_lease, _path_identity, output_reservation_path
+from .run_archive import read_archive
 
 _GROUPS = {'source', 'annotation', 'datagen', 'dataset', 'policy', 'training', 'evaluation', 'curation'}
 _HISTORY_GROUPS = _GROUPS | {'real_sim', 'capture'}
@@ -41,13 +42,8 @@ def _digest(value):
     return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
 
 
-def _hash(path):
-    with path.open('rb') as stream:
-        return hashlib.file_digest(stream, 'sha256').hexdigest()
-
-
 def _tree_hash(root, *, include_labels=False):
-    """Include payload bytes. Never follow links, devices, sockets or other filesystems."""
+    """Check local file inventory for moves without opening video and model payloads."""
     entries = []
     device = root.stat().st_dev
     def fail(error):
@@ -67,9 +63,9 @@ def _tree_hash(root, *, include_labels=False):
             elif stat.S_ISDIR(entry.st_mode):
                 value = 'directory'
             elif stat.S_ISREG(entry.st_mode):
-                if not include_labels and relative == 'manual-labels.json':
+                if relative == 'execution.log' or (not include_labels and relative == 'manual-labels.json'):
                     continue
-                value = _hash(path)
+                value = entry.st_ino, entry.st_size, entry.st_mtime_ns
             else:
                 raise ValueError(f'일반 파일이 아닙니다 · {relative}')
             entries.append((relative, value))
@@ -77,14 +73,19 @@ def _tree_hash(root, *, include_labels=False):
 
 
 def seal_result(root):
-    """Keep immutable identity in the terminal journal, never in the result itself."""
+    """The terminal journal binds a directory to its anchor and local file inventory."""
     root = Path(root)
     if root.is_symlink() or not root.is_dir():
         return None
     name = next((name for name in _ANCHORS if (root/name).is_file()), None)
     if not name or (root/name).resolve() != root/name:
         return None
-    return dict(anchor=name, sha256=_hash(root/name), tree=_tree_hash(root))
+    return dict(anchor=name, stamp=_stamp(root/name), tree=_tree_hash(root))
+
+
+def _stamp(file):
+    info = file.stat()
+    return [info.st_ino, info.st_size, info.st_mtime_ns]
 
 
 def seal_failed_report(root):
@@ -111,7 +112,9 @@ def seal_failed_report(root):
 def anchor_matches(path, seal):
     anchor = seal['anchor']
     file = Path(path)/anchor
-    return anchor in _ANCHORS and file == file.resolve() and file.is_file() and _hash(file) == seal['sha256']
+    if anchor not in _ANCHORS or file != file.resolve() or not file.is_file():
+        return False
+    return _stamp(file) == seal['stamp']
 
 
 def _managed(workspace, path):
@@ -142,15 +145,19 @@ def _jobs_in(parent):
 
 
 def _history_row(workspace, journal, root, *, record=None):
-    row = dict(path=str(root), run_id=journal.name, state='상태 불명')
+    run_id = journal.name if journal else record['run_id']
+    row = dict(path=str(root), run_id=run_id, state='상태 불명')
     try:
         data = _document(journal/'run.json') if record is None else record
-        slot = workspace/'.workbench-trash'/journal.name
+        slot = workspace/'.workbench-trash'/run_id
         if (slot/'result').is_dir():
             row['state'] = '휴지통'
             return row
-        marker = _document(output_reservation_path(root))
-        if marker['run_id'] != journal.name:
+        marker = None
+        if journal:
+            reservation = output_reservation_path(root)
+            marker = _document(reservation) if os.path.lexists(reservation) else {}
+        if journal and marker.get('run_id') != run_id:
             row['state'] = '과거 실행' if root.exists() else '누락'
         elif data.get('attempt_summary', {}).get('saved') is False:
             row['state'] = '미저장'
@@ -168,8 +175,8 @@ def _history_row(workspace, journal, root, *, record=None):
                 row['state'] = '실패 · 참조 확인 필요' if data.get('failure_cleanup_confirmed') else '실패 · 소유권 미확인'
             else:
                 row['state'] = '종료 · 참조 확인 필요'
-                if (data['status'] in ('completed', 'cancelled') and data.get('run_id') == journal.name
-                        and marker.get('run_dir') == str(journal)):
+                if (data['status'] in ('completed', 'cancelled') and data.get('run_id') == run_id
+                        and (journal is None or marker.get('run_dir') == str(journal))):
                     row['published_stage'] = data.get('stage')
                     if 'expert_round' in data.get('attempt_summary', {}):
                         row['expert_round'] = data['attempt_summary']['expert_round']
@@ -178,20 +185,50 @@ def _history_row(workspace, journal, root, *, record=None):
     return row
 
 
+def _trashed_archives(workspace, root=None):
+    """Find moved results from their receipts even after the old name is reused."""
+    for receipt in (workspace/'.workbench-trash').glob('*/receipt.json'):
+        try:
+            meta = _document(receipt)
+            original = Path(meta['path'])
+            if (root is not None and original != root) or not _managed(workspace, original):
+                continue
+            record = read_archive(receipt.parent/'result')
+            if record and record['run_id'] == receipt.parent.name == meta['run_id']:
+                yield original, record
+        except _ERRORS:
+            continue
+
+
 def result_history(workspace):
-    """List missing journals' outputs and orphans separately. No database or index writes."""
+    """Discover live journals and compact results independently, without building an index."""
     workspace = Path(workspace).resolve()
     rows, seen = [], set()
     for journal, root in _jobs(workspace):
         seen.add(root)
         rows.append(_history_row(workspace, journal, root))
-    for group in sorted(_GROUPS):
+    for group in sorted(_HISTORY_GROUPS):
         parent = workspace/group
         if not parent.is_dir() or parent.is_symlink():
             continue
         for root in parent.glob('*'):
-            if root not in seen and not root.name.startswith('.') and not root.is_symlink() and root.is_dir():
+            if root.name.startswith('.') or root.is_symlink() or not root.is_dir():
+                continue
+            try:
+                if not os.path.lexists(output_reservation_path(root)):
+                    record = read_archive(root)
+                    if record is not None:
+                        rows.append(_history_row(workspace, None, root, record=record))
+                        continue
+            except _ERRORS:
+                rows.append(dict(path=str(root), run_id=None, state='실행 기록 손상'))
+                continue
+            if root not in seen and group in _GROUPS:
                 rows.append(dict(path=str(root), run_id=None, state='별도 발행 또는 소유자 불명'))
+    ids = {row['run_id'] for row in rows}
+    for root, record in _trashed_archives(workspace):
+        if record['run_id'] not in ids:
+            rows.append(_history_row(workspace, None, root, record=record))
     return sorted(rows, key=lambda row: (row['path'], row['run_id'] or ''))
 
 
@@ -206,15 +243,17 @@ def _comparison_token(root, run_id, *, with_origin=False):
         return None
     reservation = output_reservation_path(root)
     stamp = [_path_identity(root), run_id]
-    if run_id:
-        if not reservation.is_file():
-            return None
+    if os.path.lexists(reservation):
         marker = _document(reservation)
-        if marker['run_id'] != run_id:
+        if not run_id or marker['run_id'] != run_id:
             return None
         stamp.extend((marker['run_dir'], marker.get('output_generation')))
-    elif os.path.lexists(reservation):
-        return None  # An unavailable journal cannot be bypassed by adding its path directly.
+    else:
+        record = read_archive(root)
+        if (record and record['run_id']) != run_id:
+            return None
+        if record:
+            stamp.extend((record['output_generation'], _stamp(root/'execution.log')))
     labels = []
     for name in ('run.json', 'experiment_manifest.json', 'inference_benchmark.json',
                  'manual-labels.json', *_EXPERIMENT_FILES):
@@ -251,7 +290,7 @@ def comparison_choices(workspace, extra_paths=()):
     for path in extras - {row['path'] for row in rows if row.get('published_stage')}:
         root = Path(path)
         try:
-            if os.path.lexists(output_reservation_path(root)):
+            if os.path.lexists(output_reservation_path(root)) or read_archive(root):
                 rows.append(_explicit_result(Path(workspace), root))
                 scoped.add(path)
             elif path not in known and not any(output == root for _, output in _jobs_in(root.parent)):
@@ -308,7 +347,7 @@ def verify_comparison_choice(path, expected):
         if token and token == expected['token'] and str(root) == expected['path']:
             if run_id is None:
                 return
-            if expected.get('explicit_owner'):
+            if expected.get('explicit_owner') or not os.path.lexists(output_reservation_path(root)):
                 state = _explicit_result(root.parent.parent, root)
             else:
                 journal = root.parent/'.workbench-runs'/run_id
@@ -327,13 +366,14 @@ def label_comparison_tokens(root):
     """Snapshot the selected result and its label-independent generation around a sidecar write."""
     try:
         reservation = output_reservation_path(root)
-        owner = _document(reservation)['run_id'] if os.path.lexists(reservation) else None
+        record = _document(reservation) if os.path.lexists(reservation) else read_archive(root)
+        owner = record and record['run_id']
         return _comparison_token(root, owner, with_origin=True) or (None, None)
     except _ERRORS:
         return None, None  # An unavailable comparison must not prevent a valid label save.
 
 
-def _references(workspace, root, *, generation=None):
+def _references(workspace, root, *, generation=None, compact=False):
     """Read actual input edges. An old run's own output directory is never an input."""
     edges = set()
     past_generations = set()
@@ -365,7 +405,9 @@ def _references(workspace, root, *, generation=None):
                 if key == 'datasets' and pin:
                     pin = pin[index]
                 selected = pin and pin.get('generation')
-                if selected in past_generations:
+                # A selected Recipe cannot consume a different compact generation.
+                # Active jobs above are still protected independently of these pins.
+                if selected in past_generations or (compact and selected and selected != generation):
                     reason += ' · 과거 세대 참조'
                     required = False
                 elif selected != generation:
@@ -538,7 +580,13 @@ def _journal_claim(root, journal):
 
 
 def _owner(root, *, allow_custom_journal=False):
-    marker = _document(output_reservation_path(root))
+    reservation = output_reservation_path(root)
+    if not os.path.lexists(reservation):
+        record = read_archive(root)
+        if not record:
+            raise ValueError('실행 기록을 찾을 수 없습니다.')
+        return None, record, record['output_generation']
+    marker = _document(reservation)
     journal = Path(marker['run_dir'])
     if (marker['run_id'] != journal.name or '.workbench-trash' in journal.parts
             or (not allow_custom_journal and journal.parent != root.parent/'.workbench-runs')):
@@ -554,66 +602,52 @@ class SelectionRequired(ValueError):
     """An old path alone no longer identifies the selected result."""
 
 
-def _reused_output(root, marker):
-    """An earlier marker may have been removed. Count generations, never append jobs."""
-    if marker.get('output_reused'):
-        return True
-    history = Path(marker['run_dir']).parent if marker else root.parent/'.workbench-runs'
-    generation = marker.get('output_generation')
-    generations = {generation} if generation else set()
-    for file in history.glob('*/worker_request.json'):
-        if file.parent.name in (marker.get('run_id'), generation):
-            continue
-        try:
-            request = _document(file)['request']
-            if Path(request['output_path']) != root:
-                continue
-            record = _document(file.parent/'run.json')
-            claim = _document(Path(record['claim_path']))
-            if claim.get('output_generation'):
-                generations.add(claim['output_generation'])
-                if len(generations) > 1:
-                    return True
-        except _ERRORS:
-            continue
-    return False
-
-
-def verify_result_input(path, *, allow_reused=False):
-    """Check the current owner and return the append-stable generation, when available."""
+def verify_result_input(path, *, require_selection=False):
+    """Resolve the current local generation without opening unrelated run histories."""
     path = Path(path)
     for root in (path, *path.parents):
         if not root.is_dir():
             continue
         marker = output_reservation_path(root)
-        owner = _document(marker) if os.path.lexists(marker) else {}
-        if not owner and not (root.parent/'.workbench-runs').is_dir():
-            continue
-        if not allow_reused and _reused_output(root, owner):
-            raise SelectionRequired(f'원본이 교체됨 · 새 결과 사용 시 입력을 다시 선택하세요 · {root}')
-        if not owner:
-            continue  # History can establish ambiguity, never confer ownership.
-        journal = Path(owner['run_dir'])
-        if not (journal/'run.json').is_file():
-            return owner.get('output_generation')  # The input's own schema checks still apply.
-        record = _document(journal/'run.json')
+        if os.path.lexists(marker):
+            owner = _document(marker)
+            journal = Path(owner['run_dir'])
+            record = _document(journal/'run.json') if (journal/'run.json').is_file() else {}
+        else:
+            record = owner = read_archive(root)
+            if not record:
+                continue
+        if require_selection and owner.get('output_reused'):
+            raise SelectionRequired(f'실행할 원본을 다시 선택하세요 · {root}')
         if record.get('status') == 'failed' and record.get('stage') == 'real_evaluation':
             raise ValueError(f'실패한 평가 결과를 실행 입력으로 사용할 수 없습니다 · {root}')
         if record.get('output_file_identity') and tuple(record['output_file_identity']) != _path_identity(root):
             raise ValueError(f'동일 경로의 결과 폴더가 교체되었습니다 · {root}')
         seal = record.get('result_seal')
         if seal and not anchor_matches(root, seal):
-            raise ValueError(f'기록된 실행 결과의 메타데이터 SHA-256 불일치 · {root}')
+            raise ValueError(f'실행 결과의 기준 파일이 변경되었습니다 · {root}')
         return owner.get('output_generation')
 
 
 def _selected_owner(workspace, root, run_id):
     """A trashed generation remains verifiable after its name has been reused."""
-    if run_id and os.path.lexists(workspace/'.workbench-trash'/_identifier(run_id)/'result'):
-        journal = root.parent/'.workbench-runs'/run_id
-        item, proof = _journal_claim(root, journal)
-        return journal, item, proof['output_generation']
-    return _owner(root)
+    if not run_id and not os.path.lexists(root) and not os.path.lexists(output_reservation_path(root)):
+        matches = [record for _, record in _trashed_archives(workspace, root)]
+        if len(matches) == 1:
+            run_id = matches[0]['run_id']
+    if run_id:
+        payload = workspace/'.workbench-trash'/_identifier(run_id)/'result'
+        if os.path.lexists(payload):
+            record = read_archive(payload)
+            if record and record['run_id'] == run_id:
+                return None, record, record['output_generation']
+            journal = root.parent/'.workbench-runs'/run_id
+            item, proof = _journal_claim(root, journal)
+            return journal, item, proof['output_generation']
+    journal, item, generation = _owner(root)
+    if run_id and run_id != item['run_id']:
+        raise SelectionRequired('과거 실행 · 현재 결과와 분리')
+    return journal, item, generation
 
 
 def inspect_result(workspace, path, *, run_id=None):
@@ -624,37 +658,39 @@ def inspect_result(workspace, path, *, run_id=None):
         if not root.is_relative_to(workspace) or root == workspace or root.resolve() != root:
             return dict(result, state='보호 대상')
         managed = _managed(workspace, root)
-        generation = None
-        try:
-            if managed:
+        if managed:
+            try:
                 journal, item, generation = _selected_owner(workspace, root, run_id)
-        finally:
-            # Keep the path-only impact view even when ownership is missing.
-            if not (managed and generation and (workspace/'.workbench-trash'/journal.name/'result').is_dir()):
-                result['references'] = _references(workspace, root, generation=generation)
-        if not managed:
+            except SelectionRequired as error:
+                return dict(result, state=str(error))
+            except _ERRORS:
+                if not run_id:
+                    result['references'] = _references(workspace, root)
+                raise
+        else:
+            result['references'] = _references(workspace, root)
             if root.parent.name in ('real_sim', 'capture') and root.parent.parent == workspace:
                 journal, item, _ = _owner(root)
-                if (not run_id or run_id == journal.name) and item.get('attempt_summary', {}).get('saved') is False:
+                if (not run_id or run_id == item['run_id']) and item.get('attempt_summary', {}).get('saved') is False:
                     return dict(result, state='미저장')
             return dict(result, state='보호 대상')
-        result.update(run_id=journal.name, generation=generation)
-        if run_id and run_id != journal.name:
-            return dict(result, state='과거 실행 · 현재 결과와 분리')
+        result.update(run_id=item['run_id'], generation=generation)
+        if not (workspace/'.workbench-trash'/item['run_id']/'result').is_dir():
+            result['references'] = _references(workspace, root, generation=generation, compact=journal is None)
         if item['stage'] not in MANAGED_STAGES:
             return dict(result, state='보호 대상')
-        status = read_status(journal)
-        if status.status == 'unknown':
+        status = read_status(journal).status if journal else item['status']
+        if status == 'unknown':
             return result
-        if item['phase'] != 'terminal' or status.status not in ('completed', 'failed', 'cancelled'):
+        if item['phase'] != 'terminal' or status not in ('completed', 'failed', 'cancelled'):
             return dict(result, state='진행 중')
-        if status.status == 'failed' and item.get('failure_cleanup_confirmed') is not True:
+        if status == 'failed' and item.get('failure_cleanup_confirmed') is not True:
             return dict(result, state='실패 · 소유권 또는 정리 완료 미확인')
         if item.get('attempt_summary', {}).get('saved') is False:
             return dict(result, state='미저장')
         stored = item.get('result_seal')
         expected = item.get('output_file_identity')
-        slot = workspace/'.workbench-trash'/journal.name
+        slot = workspace/'.workbench-trash'/item['run_id']
         if slot.resolve() != slot:
             return dict(result, state='보호 대상')
         payload = slot/'result'
@@ -673,27 +709,32 @@ def inspect_result(workspace, path, *, run_id=None):
             if not seal or stored and stored != seal:
                 return dict(result, state='손상 또는 교체')
             if not stored:
-                return dict(result, reason='과거 실행에 결과 SHA가 없어 이동을 차단했습니다.')
+                return dict(result, reason='과거 실행에 소유 기록이 없어 이동을 차단했습니다.')
             result['contents'] = _tree_hash(target, include_labels=True) if (target/'manual-labels.json').exists() else seal['tree']
             if stored_in_trash:
                 receipt = _document(slot/'receipt.json')
                 if receipt.get('state') != 'trashed' or (receipt['path'], receipt['generation'], receipt['run_id'], receipt['contents']) != (
-                        str(root), generation, journal.name, result['contents']):
+                        str(root), generation, item['run_id'], result['contents']):
                     return dict(result, state='휴지통 검증 실패')
                 result.update(state='휴지통', can_restore=True)
-                try:
-                    current = _owner(root)[0] == journal
-                except _ERRORS:
-                    current = False
-                if not current or os.path.lexists(root):
+                if os.path.lexists(root) or not _restore_target_available(root, journal):
                     result.update(restore_as=True, reason='원위치에 다른 결과 또는 실행 예약이 있습니다. 다른 이름으로 복원하세요.')
             else:
-                result.update(state='실패 · 정리 전용' if status.status == 'failed' else '정상',
+                result.update(state='실패 · 정리 전용' if status == 'failed' else '정상',
                               can_trash=not any(e['required'] for e in result['references']))
         result['token'] = _digest([result, stored, expected, item['status']])
     except _ERRORS as error:
         return dict(result, reason=str(error), can_trash=False, can_restore=False, can_reconnect=False)
     return result
+
+
+def _restore_target_available(root, journal):
+    if journal is None:
+        return not os.path.lexists(output_reservation_path(root))
+    try:
+        return _owner(root)[0] == journal
+    except _ERRORS:
+        return False
 
 
 def _move(source, dest):
@@ -717,7 +758,7 @@ def change_result(workspace, path, action, *, expected, source=None, run_id=None
         if restore_name is None:
             locks.enter_context(_output_lease(root))
         journal, item, generation = _selected_owner(workspace, root, run_id)
-        slot = workspace/'.workbench-trash'/journal.name
+        slot = workspace/'.workbench-trash'/item['run_id']
         payload = slot/'result'
         origin = root if action == 'trash' else payload
         dest = payload if action == 'trash' else root
@@ -726,12 +767,9 @@ def change_result(workspace, path, action, *, expected, source=None, run_id=None
                     or Path(restore_name).name != restore_name or restore_name.startswith('.')):
                 raise ValueError('복원할 새 폴더 이름을 입력하세요.')
             dest = root.with_name(restore_name)
-            if dest == root or not _managed(workspace, dest) or os.path.lexists(output_reservation_path(dest)):
-                raise ValueError('예약되지 않은 다른 폴더 이름을 선택하세요.')
+            if dest == root or not _managed(workspace, dest):
+                raise ValueError('복원할 다른 폴더 이름을 선택하세요.')
             locks.enter_context(_output_lease(dest))
-            if any(other == dest for _,other in _jobs_in(dest.parent)) or any(
-                    edge['required'] for edge in _references(workspace, dest)):
-                raise ValueError('기존 실행이나 입력이 사용하지 않는 새 폴더 이름을 선택하세요.')
         if action == 'reconnect':
             origin = Path(source).absolute()
             if (not _managed(workspace, origin) or origin == root
@@ -740,25 +778,27 @@ def change_result(workspace, path, action, *, expected, source=None, run_id=None
             locks.enter_context(_output_lease(origin))
             if any(edge['required'] for edge in _references(workspace, origin)):
                 raise ValueError('재연결 원본 경로를 참조하는 작업이 있습니다.')
-        if origin.resolve() != origin or not origin.is_dir() or dest.resolve() != dest or os.path.lexists(dest):
-            raise ValueError('경로 누락·링크 또는 목적지 충돌')
+        if os.path.lexists(dest):
+            raise ValueError(output_conflict(dest))
+        if origin.resolve() != origin or not origin.is_dir() or dest.resolve() != dest:
+            raise ValueError('경로 누락 또는 링크')
         if (origin/'.writer.lock').is_file():
             if (origin/'.writer.lock').is_symlink():
                 raise ValueError('잘못된 기록 잠금')
             locks.enter_context(_inactive(origin))
-        view = inspect_result(workspace, root, run_id=journal.name)
+        view = inspect_result(workspace, root, run_id=item['run_id'])
         if (not view['can_'+action] or view['token'] != expected or view.get('generation') != generation
                 or (view.get('restore_as') and dest == root)
                 or tuple(item['output_file_identity']) != _path_identity(origin)):
             raise ValueError('참조·소유권·세대가 달라졌거나 작업이 차단되었습니다. 참조를 다시 확인하세요.')
         if action == 'reconnect' and seal_result(origin) != item['result_seal']:
-            raise ValueError('재연결 원본의 ID 또는 SHA-256 불일치')
+            raise ValueError('재연결 원본의 식별자 또는 파일 목록 불일치')
         if action == 'trash':
             slot.mkdir(parents=True, exist_ok=True)
             if slot.resolve() != slot:
                 raise ValueError('휴지통 경로 오류')
             _sync(slot.parent)
-        receipt = dict(path=str(root), run_id=journal.name, generation=generation,
+        receipt = dict(path=str(root), run_id=item['run_id'], generation=generation,
                        contents=view.get('contents'), state='moving')
         if restore_name is not None:
             # Do not rewrite the historical output claim or transfer it to a different path.
@@ -766,23 +806,42 @@ def change_result(workspace, path, action, *, expected, source=None, run_id=None
         if action == 'trash':
             _atomic(slot/'receipt.json', receipt)
         if (_path_identity(origin) != tuple(item['output_file_identity']) or origin.resolve() != origin
-                or action == 'restore' and dest == root and _owner(root)[0] != journal
-                or dest.resolve() != dest or _selected_owner(workspace, root, journal.name) != (journal, item, generation)):
+                or action == 'restore' and dest == root and not _restore_target_available(root, journal)
+                or dest.resolve() != dest or _selected_owner(workspace, root, item['run_id']) != (journal, item, generation)):
             raise ValueError('이동 전 대상 또는 소유권이 변경되었습니다.')
         _move(origin, dest)
+        previous = None
         try:
             _sync(origin.parent)
             _sync(dest.parent)
             if _path_identity(dest) != tuple(item['output_file_identity']):
                 raise ValueError('이동 중 대상이 교체되었습니다.')
+            if restore_name is not None:
+                # A restored copy is independent. Keep a stale destination marker
+                # with the trash receipt instead of binding it to this directory.
+                marker = output_reservation_path(dest)
+                if os.path.lexists(marker):
+                    _move(marker, slot/'previous-destination.json')
+                    previous = marker
             if action != 'reconnect':
                 _atomic(slot/'receipt.json', dict(receipt, state='trashed' if action == 'trash' else 'restored'))
         except Exception as error:
             try:
                 _move(dest, origin)
+                if previous is not None:
+                    _move(slot/'previous-destination.json', previous)
                 _sync(origin.parent)
                 _sync(dest.parent)
             except OSError as rollback:
                 raise RuntimeError(f'이동 기록 실패 · 원본 보존 위치 확인 필요 {dest} · {rollback}') from error
             raise
+        if action == 'restore' and journal is None and previous is None:
+            # The restored result carries its own identity. A completed receipt
+            # must not turn into a permanent history of previously used names.
+            try:
+                (slot/'receipt.json').unlink()
+                slot.rmdir()
+                slot.parent.rmdir()
+            except OSError:
+                pass  # Other trash entries may still occupy either directory.
         return dict(path=str(root if action == 'trash' else dest), state='휴지통' if action == 'trash' else '복원 완료')

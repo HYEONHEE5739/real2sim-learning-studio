@@ -38,7 +38,7 @@ for editor in editors:
  assert editor.palette().color(QPalette.ColorRole.Base).lightness()<65
  assert editor.palette().color(QPalette.ColorRole.Text).lightness()>170
 assert w.sessions['capture'].connect_button.icon().isNull()is False
-assert w.sessions['real_sim'].capture_button.icon().isNull()is False
+assert w.sessions['real_sim'].record.icon().isNull()is False
 assert w.safety.wordWrap()and '연결'in w.safety.text()and 'Teleop'in w.safety.text()
 # Child dialogs inherit the same chrome, including native combo popup lists.
 d=QDialog(w);layout=QVBoxLayout(d);combo=QComboBox();combo.addItems(['one','two']);layout.addWidget(combo)
@@ -362,19 +362,14 @@ def test_studio_comparison_matches_cli_and_preserves_pipeline(tmp_path, monkeypa
     import sys
     from robot_learning_workbench.cli import main
 
+    from test_learning_training import _comparison_fixture
+
     evaluation = tmp_path / 'workspace' / 'evaluation'
     paths = []
     for n, successes in enumerate((0, 1, 2, 2, 3, 4), 1):
-        root = evaluation / f'sim-{n:02}'
-        root.mkdir(parents=True)
+        root = _comparison_fixture(evaluation / f'sim-{n:02}', successes, cancelled=int(n == 3),
+                                   task='pick blue' if n == 6 else 'pick red')
         paths.append(str(root))
-        protocol = dict(task='pick blue' if n == 6 else 'pick red', success={'name': 'placed'})
-        manifest = dict(stage='simulation_evaluation', engine='mujoco', scene_revision='scene',
-                        evaluation_protocol=protocol)
-        (root / 'experiment_manifest.json').write_text(json.dumps(manifest))
-        cancelled = int(n == 3)
-        summary = dict(attempts=4, successes=successes, failures=4 - successes - cancelled, cancelled=cancelled)
-        (root / 'evaluation-summary.json').write_text(json.dumps(summary))
         if n != 1:
             timing = dict(latency_ms=dict(model_forward=dict(p50=10, p95=12.5, samples=4)))
             (root / 'inference_benchmark.json').write_text(json.dumps(timing))

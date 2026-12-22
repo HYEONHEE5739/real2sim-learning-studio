@@ -40,6 +40,10 @@ def action_icon(kind):
         if kind=='capture':
             path=QPainterPath();path.moveTo(4,7);path.lineTo(8,7);path.lineTo(10,4);path.lineTo(15,4);path.lineTo(17,7);path.lineTo(20,7);path.quadTo(22,7,22,9);path.lineTo(22,19);path.quadTo(22,21,20,21);path.lineTo(4,21);path.quadTo(2,21,2,19);path.lineTo(2,9);path.quadTo(2,7,4,7)
             painter.drawPath(path);painter.drawEllipse(QRectF(8,10,8,8))
+        elif kind=='record':
+            painter.drawEllipse(QRectF(3,3,18,18))
+            painter.setBrush(QColor('#f26969' if mode==QIcon.Mode.Normal else '#82848b'))
+            painter.drawEllipse(QRectF(7,7,10,10))
         elif kind=='stop':painter.drawRoundedRect(QRectF(5,5,14,14),2,2)
         else:
             painter.translate(12,12);painter.rotate(40)

@@ -22,7 +22,7 @@ class DeviceSetup(QDialog):
             combo=QComboBox();setattr(self,key,combo);form.addRow(label,combo);combo.currentIndexChanged.connect(self.changed)
         self.robot.currentIndexChanged.connect(self.changed)
         self.model_file = QLineEdit()
-        self.model_file.setPlaceholderText('Precision 전에 선택할 작업공간 URDF')
+        self.model_file.setPlaceholderText('하드웨어 캘리브레이션 전에 선택할 작업공간 URDF')
         self.model_file.textEdited.connect(self.changed)
         model_row = QHBoxLayout()
         model_row.addWidget(self.model_file)
@@ -43,7 +43,7 @@ class DeviceSetup(QDialog):
         box.setStretchFactor(advanced_panel,1)
         box.addStretch()
         row=QHBoxLayout();box.addLayout(row)
-        for label,fn in(('장치 검색',self.search),('저장',self.save_selected),('Precision 관절 보정',self.open_precision),('닫기',self.reject)):
+        for label,fn in(('장치 검색',self.search),('저장',self.save_selected),('하드웨어 캘리브레이션',self.open_precision),('닫기',self.reject)):
             button=QPushButton(label);button.clicked.connect(fn);row.addWidget(button)
         self.apply_button=QPushButton('선택 구성 적용');self.apply_button.setObjectName('primaryAction')
         self.apply_button.clicked.connect(self.apply_selected);row.insertWidget(2,self.apply_button)
@@ -147,7 +147,7 @@ class DeviceSetup(QDialog):
                     self.accept()
                 else:
                     if self.isVisible():self.request_configurations()
-                    self.status.setText('저장됨 · Precision 관절 보정에서 각 로봇의 영점과 양끝을 기록하세요.'
+                    self.status.setText('저장됨 · 하드웨어 캘리브레이션에서 각 로봇의 영점과 양끝을 기록하세요.'
                                         if self.direct_sight else '저장됨 · 이 구성을 사용하려면 선택 구성 적용을 누르세요.')
             except Exception as error:self.status.setText(str(error))
     def select_saved(self):
@@ -186,7 +186,7 @@ class DeviceSetup(QDialog):
         self.robot.setCurrentIndex(0 if specs else 1)
         for name in('side','wrist'):
             combo=getattr(self,name);combo.blockSignals(True);combo.clear();p=cameras.get(name,{}).get('index_or_path');combo.addItem(str(p) if p is not None else '직접 시야',p);combo.blockSignals(False)
-        self.status.setText('저장 구성 복원 · '+('Precision/model rad 측정 가능 · 로봇 연결 · Teleop 버튼으로 연결 후 구동'if data['stage']!='scene_capture'else'RAW / Camera 관측 · 각도 보정 미연결 · 제어 권한 없음'))
+        self.status.setText('저장 구성 복원 · '+('관절각 rad 측정 가능 · 로봇 연결 · Teleop 버튼으로 연결 후 구동'if data['stage']!='scene_capture'else'RAW / Camera 관측 · 각도 보정 미연결 · 제어 권한 없음'))
         if self.calibration_ref:
             self.status.setText(f"보정 {self.calibration_ref['set_id']} · {self.calibration_ref['revision']} · 연결 전 지문 확인")
         self.dirty=False;self.advanced.dirty=False;self.refresh_configurations()

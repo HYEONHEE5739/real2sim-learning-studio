@@ -436,8 +436,10 @@ def test_device_profile_flows_from_binding_to_candidate_export_and_worker(tmp_pa
     assert load_device_profile(path)['profile']['base_delta']==[0.]*6
     phone_only = {}
     assert bind_device_joint_calibration(project, phone_only) is None
-    assert phone_only['reconstruction_state']['device_joint_calibration'] == read(path)
-    assert bind_device_joint_calibration(project, scene) is None
+    assert 'device_joint_calibration' not in phone_only['reconstruction_state']
+    # Only an explicitly selected corrected Scene receives the reviewed profile.
+    scene.setdefault('reconstruction_state', {})['device_joint_calibration'] = read(path)
+    agent_workspace.apply_device_side_intrinsics(scene)
     if with_side_optics:
         from real2sim_builder.cameras import rectification_parameters
         side = next(camera for camera in scene['cameras'] if camera['id']=='side')
@@ -456,7 +458,7 @@ def test_device_profile_flows_from_binding_to_candidate_export_and_worker(tmp_pa
         assert next(camera for camera in compiled['cameras'] if camera['id']=='side') == side
     context = {'training_ids':[], 'comparison_ids':[], 'input_image_ids':[]}
     freeze_inputs(project, scene, context, tmp_path/'work', {})
-    assert read(tmp_path/'work/inputs/effective_calibration.json') == read(path)
+    assert read(tmp_path/'work/inputs/real_sim_calibration.json') == read(path)
     measured = dict(zip(JOINTS, [.08,.03,-.04,.05,.11,0.]))
     names = scene['robot_model']['joint_names']
     sample = dict(session_id='capture', eligible=True, joint_names=names, q_measured=[measured[n] for n in names])
@@ -696,43 +698,17 @@ def test_failed_builder_export_does_not_register_or_replace_previous_revision(tm
     assert read(project.root/'project.yaml')==before and (project.root/'exports/good/manifest.json').read_bytes()==package_before
     assert not (project.root/'exports/broken').exists()
 
-def test_changed_registered_manifest_is_not_a_normal_selectable_scene(tmp_path):
-    workspace,project=export_registration_export_project(tmp_path);out=project.root/'exports/review'
-    export_revision(project,destination=out,allow_unvalidated=True)
-    assert execution_scenes(workspace)['scenes'],'Exported scene did not register'
-    manifest=out/'manifest.json';manifest.write_text(manifest.read_text()+'\n')
-    rows=execution_scenes(workspace)['scenes']
-    assert not rows or all(r.get('valid')is False and r.get('reason')for r in rows),'Changed package still appears as a normal Scene'
-
-def test_relocated_export_keeps_historical_locators_and_manifest_identity(tmp_path):
-    from real2sim_builder.files import relocated_export_path, sha
-    from real2sim_builder.project import Project
-    from real2sim_builder.registration import register_export
-    from real2sim_builder.scene import local_path
-    from robot_learning_workbench.recipe import _resolve
-    from types import SimpleNamespace
-
+def test_catalog_checks_metadata_and_prepare_checks_the_selected_scene(tmp_path):
+    from robot_learning_workbench.scene_preparation import registered_scene
     workspace, project = export_registration_export_project(tmp_path)
-    old = project.root/'scratch/agent/auto_001/exports/review'
-    identity = export_revision(project, destination=old, revision='auto_001-review', allow_unvalidated=True)
-    current = project.root/'exports'/identity.revision
-    old.rename(current)
-    info = read(project.root/'project.yaml')
-    entry, = info['execution_packages']
-    entry.update(previous_path=entry['path'], path=current.relative_to(project.root).as_posix())
-    write(project.root/'project.yaml', info)
-    assert not old.exists()
-    assert relocated_export_path(old/'scene.json') == current/'scene.json'
-    assert local_path(project.root, str((old/'scene.json').relative_to(project.root))) == current/'scene.json'
-    assert _resolve(SimpleNamespace(base_dir=project.root), str(old/'scene.json')) == current/'scene.json'
-    register_export(Project(project.root), current)
+    root = project.root / 'exports/review'
+    identity = export_revision(project, destination=root, allow_unvalidated=True)
+    manifest = root / 'manifest.json'
+    manifest.write_text(manifest.read_text()+'\n')
     row, = execution_scenes(workspace)['scenes']
-    assert row['previous_scene'] == str(old/'scene.json')
-    assert row['scene'] == str(current/'scene.json')
-    assert sha(current/'manifest.json') == identity.manifest_sha256
-    (current/'manifest.json').write_text('{}')
-    with pytest.raises(ValueError, match='identity changed'):
-        relocated_export_path(old/'scene.json')
+    assert row['asset_integrity'] == 'CHECKED_AT_PREPARE'
+    with pytest.raises(ValueError):
+        registered_scene(project, identity.revision)
 
 
 # Mujoco appearance
@@ -1188,7 +1164,7 @@ def test_registered_native_pose_flows_through_recipe_and_actual_render_child(tmp
     data['output']['directory'] = str(tmp_path / 'paired')
     path = tmp_path / 'paired.yaml'; write(path, data)
     plan = prepare_recipe(read_recipe(path)); plan.output_path.mkdir()
-    assert 'authored_render.py' not in {Path(p).name for p in plan.effective_settings['code_files']}
+    assert 'code_files' not in plan.effective_settings
     process = RenderProcess(plan, mapping)
     try:
         deadline = time.monotonic() + 15
@@ -1379,7 +1355,7 @@ def native_reconstruction_execution_native_project(tmp_path):
     profile.pop('runtime_model_binding',None)
     model=project.root/'input/robot.urdf'
     mesh=project.root/'input/tetra.obj'
-    mesh.write_text('v 0 0 0\nv .025 0 0\nv 0 .025 0\nv 0 0 .025\nf 1 3 2\nf 1 2 4\nf 1 4 3\nf 2 3 4\n')
+    mesh.write_text('v 0 0 0\nv .025 .001 .001\nv .001 .025 .001\nv .001 .001 .025\nf 1 3 2\nf 1 2 4\nf 1 4 3\nf 2 3 4\n')
     links=['base','shoulder','upper_arm','forearm','wrist','gripper','jaw']
     text=['<robot name="synthetic">']
     for name in links:
@@ -1670,7 +1646,8 @@ def test_precision_revision_reopens_same_p2_for_scene_and_workbench(tmp_path,mon
     from dataclasses import asdict
     from real2sim_builder.export import publish_calibration_revision, verify_package
     from robot_learning_workbench.robot.registration import publish_calibration
-    from robot_learning_workbench.robot.effective_profile import FILENAME, pipeline_profile
+    from robot_learning_workbench.robot.effective_profile import pipeline_profile
+    from scene_contract.effective_calibration import FILENAME
     from scene_contract.calibration_set import read_set, reference
     from scene_contract.so101 import mapper_from_scene
     from test_calibration_contract import measured_pair
@@ -1720,12 +1697,12 @@ def test_precision_revision_reopens_same_p2_for_scene_and_workbench(tmp_path,mon
     assert sha(destination/FILENAME)==calibration['effective_sha256']
     for key in ('leader_device_profile','device_profile'):
         device = selected.parent/read(selected)['inputs'][key]
-        assert pipeline_profile(updated,device,configuration=selected)==(
+        assert pipeline_profile(updated,configuration=selected)==(
             destination/FILENAME,'scene',calibration['effective_sha256'])
         with pytest.raises(ValueError):
-            pipeline_profile(updated,device,configuration=config)
+            pipeline_profile(updated,configuration=config)
         with pytest.raises(ValueError):
-            pipeline_profile(package,device,configuration=selected)
+            pipeline_profile(package,configuration=selected)
     setup = real_sim_setup(workspace,project.root,destination/'scene.json','mujoco')
     assert setup['recipe']['inputs']['device_effective_calibration']==str(destination/FILENAME)
     assert setup['joint_correction']['enabled']
@@ -1741,8 +1718,7 @@ def test_precision_revision_reopens_same_p2_for_scene_and_workbench(tmp_path,mon
     source_plan = prepare_recipe(read_recipe(source_recipe))
     verify_prepared_inputs(source_plan)
     assert source_plan.resolved_inputs['calibration_set']['sha256']==calibration['sha256']
-    from scene_contract import calibration_set
-    assert str(Path(calibration_set.__file__).resolve()) in source_plan.effective_settings['code_files']
+    assert 'code_files' not in source_plan.effective_settings
     adapter,state = pipeline_joint_adapter(source_plan)
     assert state['sha256']==calibration['effective_sha256']
     q = np.array([0.,0.,0.,0.,0.,np.pi/6])
@@ -1783,30 +1759,19 @@ def test_precision_revision_reopens_same_p2_for_scene_and_workbench(tmp_path,mon
     assert state['source']=='scene' and state['sha256']==calibration['effective_sha256']
     np.testing.assert_allclose(adapter.real_to_sim(q),corrected,atol=1e-9)
     with pytest.raises(ValueError):
-        pipeline_profile(updated,device,configuration=leader_cfg)
+        pipeline_profile(updated,configuration=leader_cfg)
 
 
-def test_pipeline_prefers_selected_configuration_and_device_profile(tmp_path):
+def test_pipeline_uses_only_declared_scene_correction(tmp_path):
     from types import SimpleNamespace
     from robot_learning_workbench.robot.effective_profile import FILENAME, pipeline_profile
 
-    root = tmp_path / 'scenes/project/exports/revision'
-    root.mkdir(parents=True)
-    package = SimpleNamespace(root=root, files=())
-    devices = tmp_path / 'devices'
-    default = devices / 'so-101-device' / FILENAME
-    local = devices / 'custom-follower' / FILENAME
-    configured = devices / 'explicit-config' / FILENAME
-    for path in (default, local, configured):
-        path.parent.mkdir(parents=True)
-        path.write_text('{}')
-    device = local.parent / 'follower.json'
-    assert pipeline_profile(package, device, configuration=configured.parent / 'capture.yaml', archived=True) == (configured, 'device', None)
-    assert pipeline_profile(package, device, archived=True) == (local, 'device', None)
-    local.unlink()
-    assert pipeline_profile(package, device, archived=True) == (default, 'device', None)
+    package = SimpleNamespace(root=tmp_path, scene={}, files=())
+    (tmp_path / FILENAME).write_text('{}')
+    assert pipeline_profile(package) is None
     package.files = (SimpleNamespace(path=FILENAME, sha256='a'*64),)
-    assert pipeline_profile(package, device) == (root / FILENAME, 'scene', 'a'*64)
+    assert pipeline_profile(package) == (tmp_path / FILENAME, 'scene', 'a'*64)
+
 
 def test_bounded_inverse_converges_with_strong_gravity_coupling():
     from types import SimpleNamespace
@@ -1976,15 +1941,13 @@ def test_execution_scene_catalog_lists_registered_packages_without_full_validati
     assert all(set(row["engines"]) == {"mujoco"} for row in rows)
     assert calls == Counter(), "Catalog selection expanded the immutable asset closure"
 
-def test_changed_manifest_is_not_a_normal_selectable_scene(exported_scene):
+def test_invalid_manifest_does_not_poison_the_list(exported_scene):
     workspace, _, destination, _ = exported_scene
     assert execution_scenes(workspace)["scenes"]
-    manifest = destination / "manifest.json"
-    manifest.write_text(manifest.read_text() + "\n")
-
+    (destination / "manifest.json").write_text("{")
     rows = execution_scenes(workspace)["scenes"]
-
     assert not rows or all(row.get("valid") is False and row.get("reason") for row in rows)
+
 
 @pytest.mark.parametrize("engine", ["mujoco"])
 def test_real_sim_settings_resolution_does_not_validate_asset_closure(exported_scene, monkeypatch, engine):
@@ -2127,418 +2090,289 @@ export_project = export_registration_export_project
 native_project = native_reconstruction_execution_native_project
 
 
-@pytest.mark.parametrize('native_pose',[False,True],ids=['synthetic','mujoco'])
-def test_p2_video_manual_session_to_checked_publication(tmp_path,monkeypatch,native_pose):
-    """No USB or network. Exercise real sealing, Prepare, two MP4 writers, consent and P2 approval."""
-    import time
+def _p2_checkpoint(source, root, monkeypatch):
+    """Persist the same proof through Native, official Dataset and a sealed, untrained Policy."""
     from types import SimpleNamespace
-    from real2sim_builder.project import Project
-    from real2sim_builder.registration import register_export
-    from robot_learning_workbench.scene_preparation import resolve_registered_pose
-    from robot_learning_workbench.robot import p2_video as video, pose_render
-    from robot_learning_workbench.robot.p2_video import run_analysis
-    from scene_contract.so101 import JOINTS, PrecisionMapper
-    from scene_contract.calibration_set import read_set
-    from test_calibration_contract import measured_pair
+    from test_dataset_publication import _write_native
+    from test_learning_training import _tiny_checkpoint, _ui_config, _official_validate
+    from robot_learning_workbench.data import lerobot
+    from robot_learning_workbench.data.video import AsyncVideoWriter
+    from robot_learning_workbench.engines import common
+    from robot_learning_workbench.learning.policy import checkpoint_record, seal_checkpoint
+    from robot_learning_workbench.recipe import _plain
 
-    workspace, project, _ = native_project(tmp_path)
-    if native_pose:
-        # View the entire synthetic six-axis chain from the side, without self-occluding projections.
-        authored = project.scene
-        c,s = float(np.cos(.85)), float(np.sin(.85))
-        authored['cameras'][0]['pose']['value'] = [[1.,0.,0.,.05],[0.,-c,s,-.35],[0.,-s,-c,.4],[0.,0.,0.,1.]]
-        project.save_scene(authored)
-        write(project.root/'working/validation/report.json',dict(passed=False,input_signature=project.signature()))
-    model = project.root/project.scene['robot_model']['path']
-    parent = project.root/'exports/parent'
-    export_revision(project,destination=parent,allow_unvalidated=True,
-                    native_options={'initial_joint_rad':[0.]*6})
-    register_export(Project(project.root),parent)
-    scene, settings = resolve_registered_pose(Project(project.root),parent/'scene.json','mujoco')
-    cfg = measured_pair(workspace,monkeypatch,model=model)
-    inputs = {k:str((cfg.parent/v).resolve()) for k,v in read(cfg)['inputs'].items() if not k.startswith('leader_')}
-    inputs.update(configuration=str(cfg),project=str(project.root),scene=str(scene),engine_config=str(project.root/settings))
-    folder = workspace/'calibration/p2_test'
-    recipe = tmp_path/'p2.yaml'
-    write(recipe,dict(schema_version=1,stage='paired_session',engine='mujoco',inputs=inputs,
-                      execution=dict(device_source='hardware'),output=dict(directory=str(folder))))
-    plan = prepare_recipe(read_recipe(recipe))
-    mapper = PrecisionMapper(read(inputs['calibration_profile']))
-    profile = mapper.profile
-    specs = {j:profile['joints'][j]['motor'] for j in JOINTS}
-    follower = SimpleNamespace(read_only=True,precision_mapper=mapper,motor_specs=specs,
-        bus=SimpleNamespace(sync_read=lambda *a,**k:dict.fromkeys(JOINTS,0)),connect=lambda:None,close=lambda:None)
-    state = dict(frame=0)
-    def read_follower():
-        raw = dict.fromkeys(JOINTS,2047)
-        raw[JOINTS[0]] += 16*state['frame']
-        follower.last_raw = raw
-        measured = mapper.raw_to_observation(raw)
-        state['q'] = measured[JOINTS[0]]
-        stamp = dict(monotonic_ns=time.monotonic_ns())
-        return measured, dict(start=stamp,end=stamp)
-    follower.read = read_follower
-    def frame(position):
-        img = np.zeros((480,640,3),np.uint8)
-        x = round(240+position*250)
-        img[110:330,x:x+70] = 220
-        return img
-    def packet(t,**kwargs):
-        state['frame'] += 1
-        stamp = dict(monotonic_ns=t-10)
-        rgb = frames[state['frame']-1] if native_pose else frame(state['q']+.06)
-        return dict(sequence=state['frame'],read_start=stamp,read_end=stamp,rgb=rgb)
-    camera = SimpleNamespace(start=lambda:None,nearest=packet,close=lambda:None)
-    class Projector:
-        joint_limits = np.array([[-2.,2.]]*6)
-        def render(self,q):
-            return dict(applied_sim_joint_rad=q,images=dict(side=frame(q[0])),sim_cameras=dict(side={}))
-        def close(self):
-            pass
-    def project_points(_,camera,q):
-        return np.array([[70+50*j+250*q[0],80+40*j] for j in range(6)])
-    from contextlib import closing
-    view = video.preview_view(plan,mapper.metadata())
-    with closing(pose_render.create_pose_renderer(view,tmp_path/'projector')) as renderer:
-        pose = np.zeros(6)
-        frame_data = renderer.render(pose)
-        assert frame_data['images']['side'].shape == (480,640,3) and frame_data['physics_steps']==0
-        pixels = video._project(renderer,frame_data['sim_cameras']['side'],pose)
-        assert pixels.shape == (6,2) and np.isfinite(pixels).any()
-        if native_pose:
-            frames, actual = [], []
-            for index in range(25):
-                angle = video.joint_angle(profile['joints'][JOINTS[0]],2047+16*index)
-                pose[0] = angle+.06
-                sample = renderer.render(pose)
-                frames.append(sample['images']['side'].copy())
-                px = video._project(renderer,sample['sim_cameras']['side'],pose)
-                actual.append((px/[.64,.48]).tolist())
-    if not native_pose:
-        monkeypatch.setattr(pose_render,'create_pose_renderer',lambda *_:Projector())
-        monkeypatch.setattr(video,'_project',project_points)
-    seen = []
-    def commands():
-        if state['frame']==1:
-            return [dict(kind='session_record_start',command_id='record')]
-        if state['frame']==25:
-            return [dict(kind='session_finish',command_id='end')]
-        return [dict(kind='session_heartbeat',payload=dict(timestamp_ns=time.monotonic_ns()))]
-    video.record(plan,{'follower':follower},{'side':camera},seen.append,commands)
-    report = read(folder/'session-report.json')
-    assert len(report['frames'])==24 and report['frames'][0]['raw']['gripper']==2047
-    progress = [e['payload']['progress'] for e in seen if e['kind']=='status']
-    assert not progress[0]['recording'] and progress[0]['p2_frames']==0
-    assert progress[-1]['recording'] and progress[-1]['p2_frames']==24
-    assert report['frames'][0]['sequence']==2 and report['frames'][-1]['sequence']==25
-    assert all(r['sim_q']==r['q'] for r in report['frames'])
-    assert set(video._decode(folder/'sim_side.mp4',range(24),24))==set(range(24))
-    assert set(video._decode(folder/'side.mp4',range(24),24))==set(range(24))
-    args = dict(folder=str(folder),configuration=str(cfg),workspace=str(workspace))
-    history_args = dict(workspace=str(workspace),project=str(project.root))
-    def history():
-        return run_analysis('history',history_args)['recordings']
-    row = history()[0]
-    assert row['frame_count']==24 and row['status']=='complete' and row['revision']=='parent'
-    assert Path(row['thumbnail']).is_file() and row['analyses']==[]
-    source = folder/'session-report.json'
-    original_report = source.read_bytes()
-    for field in ('raw', 'q'):
-        changed = copy.deepcopy(report)
-        if field == 'raw':
-            changed['frames'][1]['raw'].pop('gripper')
-        else:
-            changed['frames'][1]['q'][2] += .01
-        source.write_text(json.dumps(changed))
-        with pytest.raises(ValueError, match='Raw'):
-            run_analysis('preview', args)
-    source.write_bytes(original_report)
-    args['report_sha256'] = row['report_sha256']
-    calls = []
-    def fake(sheet,model,*,authorized_sha256,effort,fit,checkpoint):
-        assert sha(sheet)==authorized_sha256==preview['sheet_sha256']
-        assert effort=='high' and fit==preview['fit'] and max(fit)<min(preview['holdout'])
-        calls.append(model)
-        if len(calls)==1:
-            run_analysis('cancel',dict(args,output=str(sheet.parent)))
-            checkpoint()
-        detected = [(project_points(None,None,np.array(report['frames'][i]['q'])+.06)/[.64,.48]).tolist() for i in fit]
-        if native_pose:
-            detected = [actual[i+1] for i in fit]
-        return dict(model=model,usable=True,reason='모의 관측 · Sim보다 오른쪽으로 이동한 관절 중심을 검출했습니다.',
-                    proposal='검증 자세에서도 같은 오차가 감소하는지 확인하세요.',joints=detected)
-    monkeypatch.setattr(video,'_codex',fake)
-    from robot_learning_workbench.cli import main
-    from contextlib import redirect_stdout
-    from io import StringIO
-    def cli(action,*params):
-        stream = StringIO()
-        with redirect_stdout(stream):
-            assert main(['p2',action,str(folder),*params]) == 0
-        return json.loads(stream.getvalue())
-    assert cli('history')[0]['status']=='complete'
-    preview = cli('preview')
-    out = Path(preview['output'])
-    assert not calls and out.parent==folder/'analyses'
-    assert history()[0]['analyses'][0]['status']=='preview'
-    accepted = dict(args | preview,model='fixture-astra',effort='high')
-    consent = ['p2','analyze',str(folder),'--attempt',out.name,'--model','fixture-astra',
-               '--effort','high','--review-sha256',preview['sha256']]
-    assert main(consent)==2 and not calls
-    assert main(consent+['--approve-sheet',preview['sheet_sha256']])==2
-    assert calls==['fixture-astra']
-    assert history()[0]['analyses'][0]['status']=='cancelled'
-    assert (out/'index.html').is_file() and (out/'execution.log').is_file()
-    retry = dict(args,output=str(out))
-    retried = run_analysis('preview',retry)
-    assert retried['output']==str(out)
-    accepted['sha256'] = retried['sha256']
-    prior_preview = (out/'review.json').read_bytes()
-    original_fit = video._fit
-    def fail(*a,**kw):
-        raise RuntimeError('fixture interrupted')
-    monkeypatch.setattr(video,'_fit',fail)
-    with pytest.raises(RuntimeError,match='fixture interrupted'):
-        run_analysis('analyze',accepted)
-    assert 'fixture interrupted' in (out/'index.html').read_text()
-    assert run_analysis('rebuild',retry)['path']==str(out/'index.html')
-    cached = run_analysis('preview',retry)
-    assert cached['has_response']
-    accepted['sha256'] = cached['sha256']
-    # A stale preview has the same recording and image hashes but no model response.
-    # A cached-only resume must not send the sheet again.
-    reviewed = (out/'review.json').read_bytes()
-    (out/'review.json').write_bytes(prior_preview)
-    with pytest.raises(ValueError,match='변경'):
-        run_analysis('analyze',accepted)
-    assert len(calls)==2 and (out/'review.json').read_bytes()==prior_preview
-    (out/'review.json').write_bytes(reviewed)
-    monkeypatch.setattr(video,'_fit',original_fit)
-    result = cli('resume','--attempt',out.name)
-    assert result['candidate_sha256']
-    if native_pose:
-        assert result['offsets'][0]==pytest.approx(.06,abs=.015)
-    else:
-        assert len(result['held_axes'])==4
-    assert result['can_approve'] and len(calls)==2 and result['scores']['validation_stats']['count']==3
-    assert result['scores']['validation_stats']['after']['p95']<result['scores']['validation_stats']['before']['p95']
-    before = (out/'index.html').read_bytes()
-    assert b'<script>' not in before
-    escaped = tmp_path/'escaped'
-    escaped.mkdir()
-    video.rebuild_report(escaped,dict(result,reason='<script>never()</script>',html_sha256=None))
-    assert '&lt;script&gt;' in (escaped/'index.html').read_text()
-    (out/'index.html').unlink()
-    assert run_analysis('rebuild',retry)['path']==str(out/'index.html')
-    assert (out/'index.html').read_bytes()==before
-    report_path = out/'index.html'
-    original_stat = report_path.stat()
-    assert run_analysis('rebuild',retry)['html_sha256']==sha(report_path)
-    assert report_path.stat().st_ino==original_stat.st_ino and report_path.stat().st_mtime_ns==original_stat.st_mtime_ns
-    report_path.write_bytes(b'<script>tampered()</script>')
-    with pytest.raises(ValueError,match='변경'):
-        run_analysis('rebuild',retry)
-    assert report_path.read_bytes()==b'<script>tampered()</script>'
-    report_path.write_bytes(before)
-    relocated = tmp_path/'moved'
-    shutil.copytree(folder,relocated)
-    import re
-    index = relocated/'analyses'/out.name/'index.html'
-    for path in re.findall(r'(?:href|src)="([^"]+)"',index.read_text()):
-        assert not Path(path).is_absolute() and (index.parent/path).is_file()
-    # Legacy manifests have no session ID, unit markers or per-frame render copy.
-    if not native_pose:
-        legacy = folder.with_name('p2_legacy')
-        legacy.mkdir()
-        old = {k:v for k,v in report.items() if k in ('schema','binding','paths','mapping','scene','frames',
-                                                       'joints','inputs','videos')}
-        old['frames']=[{k:v for k,v in row.items() if k not in ('pair_id','skew_ms','sim_q')}
-                       for row in report['frames']]
-        write(legacy/'session-report.json',old)
-        for name in ('side.mp4','sim_side.mp4'):
-            shutil.copy2(folder/name,legacy/name)
-        legacy_args = dict(args,folder=str(legacy),report_sha256=sha(legacy/'session-report.json'))
-        assert run_analysis('preview',legacy_args)['fit']==preview['fit']
-        for name,status in [('p2_interrupted','incomplete'),('p2_corrupt','damaged')]:
-            partial = folder.with_name(name)
-            partial.mkdir()
-            write(partial/'session-report.json',dict(report,session_id=name,status='incomplete',
-                                                    duration_s='bad' if name=='p2_corrupt' else 1.))
-            assert next(r for r in history() if Path(r['folder'])==partial)['status']==status
-        assert next(r for r in history() if Path(r['folder'])==folder)['status']=='complete'
-    new = run_analysis('preview',args)
-    assert new['output']!=str(out) and len(next(r for r in history() if Path(r['folder'])==folder)['analyses'])==2
-    blocked = dict(args | new,model='fixture-astra',effort='high')
-    sheet = Path(new['output'])/'fit.png'
-    sheet.write_bytes(b'changed')
-    with pytest.raises(ValueError,match='변경'):
-        run_analysis('analyze',blocked)
-    assert len(calls)==2
-    assert source.read_bytes()==original_report
-    with pytest.raises(ValueError,match='변경'):
-        run_analysis('preview',{**args,'report_sha256':'stale'})
-    assert result['sag']==[0.]*5 and len(result['scores']['validation'])==3
-    check = Path(result['output'])/'check.png'
-    proof = check.read_bytes()
-    check.write_bytes(b'changed')
-    request = dict(args,publish=True,output=result['output'],sha256=result['sha256'])
-    original = sha(project.root/'project.yaml')
-    with pytest.raises(ValueError,match='변경'):
-        run_analysis('approve',request)
-    assert sha(project.root/'project.yaml')==original
-    check.write_bytes(proof)
-    from robot_learning_workbench.ui.session_operations import real_sim_setup, calibration_options
-    candidate = cli('approve','--attempt',out.name,'--review-sha256',result['sha256'])
-    assert not candidate['published'] and sha(project.root/'project.yaml')==original
-    assert any(option['p2'] and option['path']==candidate['path'] for option in calibration_options(workspace))
-    assert cli('rebuild','--attempt',out.name)['path']==str(out/'index.html')
-    side = folder/'side.mp4'
-    original_video = side.read_bytes()
-    side.write_bytes(original_video+b'x')
-    with pytest.raises(ValueError,match='변경'):
-        run_analysis('rebuild',retry)
-    side.write_bytes(original_video)
-    single = workspace/'devices/precision-followerTrue/capture.yaml'
-    assert 'leader_device_profile' in read(single)['inputs'] and 'leader_calibration_profile' not in read(single)['inputs']
-    observe = real_sim_setup(workspace,project.root,scene,'mujoco',calibration_configuration=single,enabled=False)
-    write(recipe,observe['recipe'])
-    assert 'leader_device_profile' not in prepare_recipe(read_recipe(recipe)).resolved_inputs
-    for p2, enabled in [(None,False),(None,True),(candidate['path'],True)]:
-        direct = real_sim_setup(workspace,project.root,scene,'mujoco',
-                                calibration_configuration=str(cfg),p2_configuration=p2,enabled=enabled)
-        write(recipe,direct['recipe'])
-        prepared = prepare_recipe(read_recipe(recipe))
-        entry = prepared.resolved_inputs['calibration_set']
-        assert entry['selection']=='explicit'
-        from robot_learning_workbench import cli as cli_module
-        from robot_learning_workbench.ui import operations
-        from robot_learning_workbench.robot import session_devices
-        with monkeypatch.context() as offline:
-            offline.setattr(cli_module,'prepare',lambda *a,**kw: prepared)
-            offline.setattr(session_devices,'construct',lambda plan:({'follower':follower},{},None))
-            assert operations.prepared(str(recipe),'')['state']=='runtime_ready'
-        assert entry['correction']==('forward' if p2 else ('unselected' if enabled else 'disabled'))
-        assert bool(prepared.resolved_inputs.get('device_effective_calibration'))==bool(p2)
-        if not enabled and not native_pose:
-            # Use the normal Teleop writer against the prepared Scene and real
-            # sealed calibration fixture, then reopen it via the offline CLI.
-            clock = [1_000_000_000]
-            rec = video.TeleopRecording(prepared,wrist=False,clock=lambda:clock[0])
-            try:
-                for i,row in enumerate(report['frames']):
-                    clock[0] += 800_000_000
-                    stamp = dict(monotonic_ns=clock[0])
-                    q = row['q']
-                    feedback = dict(q_measured=q,raw=row['raw'],timestamp_ns=clock[0],
-                                    feedback_interval=dict(start=stamp,end=stamp))
-                    packet = dict(sequence=i,read_start=stamp,read_end=stamp,rgb=frame(q[0]+.06))
-                    live = dict(id=str(i),generation=i+1,applied_sim_joint_rad=q)
-                    render = SimpleNamespace(last_live=live,last_live_images={'side':frame(q[0])})
-                    until = time.monotonic()+5
-                    while rec.queue.full() and rec.worker.is_alive() and time.monotonic()<until:
-                        time.sleep(.002)
-                    rec.capture(str(i),feedback,{'side':packet},None,render)
-                clock[0] = rec.start+20_000_000_000
-                rec.capture(None,None,None,None,None)
-            finally:
-                rec.finish('incomplete')
-                rec.worker.join(20)
-            assert rec.status=='completed' and len(rec.frames)==24,rec.error
-            stream = StringIO()
-            with redirect_stdout(stream):
-                assert main(['p2','preview',str(rec.folder)])==0,stream.getvalue()
-            chosen = json.loads(stream.getvalue())
-            assert len(chosen['fit'])==6 and len(chosen['holdout'])==3
-            assert max(chosen['fit'])<16<=min(chosen['holdout']) and len(calls)==2
-    assert sha(project.root/'project.yaml')==original
-    if not native_pose:
-        from robot_learning_workbench.recipe import verify_prepared_inputs, RecipeError
-        policy = tmp_path/'policy'
-        write(policy/'config.json',{})
-        def direct_plan(mode, p2_path):
-            execution = dict(episodes=1)
-            fields = dict(scene=str(scene),calibration_configuration=str(cfg))
-            if p2_path:
-                fields['p2_configuration'] = p2_path
-            if mode=='source':
-                write(recipe,dict(schema_version=1,stage='source',engine='mujoco',inputs=fields,
-                                  execution=execution,output=dict(directory=mode)))
-            else:
-                write(recipe,dict(schema_version=1,stage='real_evaluation',inputs=dict(fields,policy=str(policy)),
-                      execution=dict(execution,mode=mode,enable_motion=mode=='execute'),output=dict(directory=mode)))
-            plan = prepare_recipe(read_recipe(recipe))
-            verify_prepared_inputs(plan)
-            return plan
-        source = direct_plan('source',candidate['path'])
-        assert pipeline_joint_adapter(source)[1]['enabled']
-        assert direct_plan('observe_only',None).resolved_inputs['calibration_set']['correction']=='unselected'
-        for mode in ('gripper_once','execute'):
-            with pytest.raises(RecipeError,match='역변환'):
-                direct_plan(mode,candidate['path'])
-            with pytest.raises(RecipeError,match='승인된'):
-                direct_plan(mode,None)
-        checked = cli('approve','--attempt',out.name,'--review-sha256',result['sha256'],'--approve-inverse')
-        for mode in ('gripper_once','execute'):
-            live_plan = direct_plan(mode,checked['path'])
-            assert live_plan.resolved_inputs['calibration_set']['correction']=='forward_inverse'
-            if mode=='gripper_once':
-                from robot_learning_workbench.robot.configuration import prepare_gripper_command
-                assert not prepare_gripper_command(follower,live_plan)['motion_approved']
-        assert sha(project.root/'project.yaml')==original
-    from real2sim_builder import export as builder_export
-    def broken_publish(*a,**kw):
-        raise RuntimeError('sealing interrupted')
-    with monkeypatch.context() as ctx:
-        ctx.setattr(builder_export,'publish_calibration_revision',broken_publish)
-        with pytest.raises(RuntimeError,match='sealing interrupted'):
-            run_analysis('approve',request)
-        assert sha(project.root/'project.yaml')==original
-    saved = run_analysis('approve',request)
-    assert bound_configuration(project.root,workspace)==Path(saved['path'])
-    from robot_learning_workbench.robot.registration import recent_device_configuration
-    assert recent_device_configuration(workspace)==Path(saved['path'])
-    assert not read_set(saved['path'])['effective']['inverse_approved']
-    assert (project.root/'exports'/saved['revision']/'scene.json').is_file()
-    reopened = resolve_registered_pose(Project(project.root),project.root/'exports'/saved['revision']/'scene.json',
-                                       'mujoco',with_calibration=True)
-    assert reopened[2]==saved['calibration'] and reopened[3]==read_set(saved['path'])['effective_sha256']
-    published = [a for r in history() for a in r['analyses'] if a.get('status')=='published']
-    assert len(published)==1 and not published[0]['can_approve'] and not published[0]['can_resume']
-    with pytest.raises(ValueError,match='변경'):
-        run_analysis('approve',request)
+    from scene_contract.so101 import execution_urdf
+    urdf = sha(execution_urdf(source.scene))
+    model = dict(engine='mujoco', model_sha256=urdf, urdf_sha256=urdf, model_config={})
+    execution = common.source_execution_contract(source, **model, active_objects=(), joint_order=JOINTS)
+    source_data = _write_native(root/'source-data',execution)
+    options = _plain(source.effective_settings)
+    options['execution']['mode'] = 'automatic'
+    annotated = common.annotation_execution_contract(replace(source, effective_settings=options), source_data, **model)
+    demos = _write_native(root/'annotations',annotated)
+    pool = SimpleNamespace(episode_ids=['ep0','ep1'], env_cfg=SimpleNamespace(subtask_configs={}))
+    base = dict(execution)
+    del base['execution_basis_sha256']  # Datagen must inherit the annotation's proof.
+    generated = common.generation_execution(source, base, demos, pool, SimpleNamespace(identity={'model_sha256':urdf}),
+                                            dict(seed=3,target_successes=2,max_attempts=2))
+    media = {}
+    for name in ('side','wrist'):
+        media[name] = root/(name+'.mp4')
+        writer = AsyncVideoWriter(media[name],width=640,height=480)
+        try:
+            for i in range(3):
+                writer.write(np.full((480,640,3),10+i,np.uint8))
+        finally:
+            writer.close()
+    generated_data = _write_native(root/'generated',generated,media=media)
+    dataset = lerobot.materialize(generated_data.root,root/'dataset',task='pick red cube')
+    requested = _ui_config(dataset,root/'training')
+    resolved = _official_validate(requested,root/'request/train_config.json',monkeypatch)
+    checkpoint = _tiny_checkpoint(root/'model/000001',resolved)
+    seal_checkpoint(checkpoint,dataset=dataset,config=requested,recipe_sha256=source.recipe_sha256)
+    contract = checkpoint_record(checkpoint)['control_contract']
+    assert contract == lerobot.control_contract(dataset)
+    for catalog in (source_data,demos,generated_data):
+        assert catalog.execution['execution_basis_sha256'] == contract['execution_basis_sha256']
+    return contract
+
+
+def _teleop_take(plan, rows, images, *, interval_ns):
+    """Pass measured packets and already-rendered views through the actual video writers."""
+    from robot_learning_workbench.robot import p2_video as video
+
+    clock = [1_000_000_000]
+    rec = video.TeleopRecording(plan,clock=lambda:clock[0])
+    try:
+        for i,row in enumerate(rows):
+            clock[0] += interval_ns
+            stamp = dict(monotonic_ns=clock[0])
+            q = row['q']
+            feedback = dict(q_measured=q,raw=row['raw'],timestamp_ns=clock[0],
+                            feedback_interval=dict(start=stamp,end=stamp))
+            real, sim = images(i,q)
+            packets = {k:dict(sequence=i,read_start=stamp,read_end=stamp,rgb=image)
+                       for k,image in real.items()}
+            live = dict(id=str(i),generation=i+1,applied_sim_joint_rad=q)
+            render = SimpleNamespace(last_live=live,last_live_images=sim)
+            until = time.monotonic()+5
+            while rec.queue.full() and rec.worker.is_alive() and time.monotonic()<until:
+                time.sleep(.002)
+            rec.capture(str(i),feedback,packets,None,render)
+        assert rec.progress()['seconds']==len(rows)*interval_ns/1e9
+        clock[0] += 100_000_000
+        rec.finish('completed')
+    finally:
+        rec.finish('incomplete')
+        rec.worker.join(20)
+    assert rec.status=='completed' and len(rec.frames)==len(rows),rec.error
+    return rec
 
 
 def test_calibration_review_rejects_returned_poses_mislabeled_frames_and_camera_motion():
     from robot_learning_workbench.robot import p2_video as video
+    from robot_learning_workbench.robot import recording_refit as refit
     rows = [dict(frame=i, sequence=i+1, camera_ns=i, position_ns=i+1, q=[i*.03]+[0.]*5) for i in range(24)]
     for i in range(16,24):
         rows[i]['q'] = rows[0]['q']
-    with pytest.raises(ValueError,match='중복'):
+    with pytest.raises(ValueError,match='검증 자세'):
         video._samples(rows)
     fit = [0,3,6,9,12,15]
     frames = [dict(frame=i,joints=[[500,500]]*6,confidence=[1.]*6) for i in fit]
     response = dict(usable=True,alignment='camera',reason='stationary base moved',proposal='refit camera',frames=frames)
-    assert not video._read_model_observations(response,'mock',fit)['usable']
+    assert not refit._read_model_observations(response,'mock',fit)['usable']
     with pytest.raises(ValueError,match='프레임'):
-        video._read_model_observations(dict(response,frames=frames[::-1]),'mock',fit)
+        refit._read_model_observations(dict(response,frames=frames[::-1]),'mock',fit)
     frames[3]['confidence'][0] = 1.01
     with pytest.raises(ValueError,match='신뢰도'):
-        video._read_model_observations(response,'mock',fit)
+        refit._read_model_observations(response,'mock',fit)
     marks = {i:[[320.,240.]] for i in fit}
     observations = {i:{0:np.array([332.,240.])} for i in fit}
-    assert video._base_alignment(marks,observations)['mismatch']
+    assert refit._base_alignment(marks,observations)['mismatch']
     from robot_learning_workbench.ui.session_operations import execute
     with pytest.raises(ValueError,match='Unknown session'):
         execute('session_effective_profile_approve',{})
 
 
 def test_calibration_review_folder_replacement_cannot_publish_late_results(tmp_path):
-    from robot_learning_workbench.robot import p2_video as video
-    attempt = tmp_path/'analyses'/'trial'
+    from robot_learning_workbench.robot import recording_refit as refit
+    attempt = tmp_path/'recordings'/'take'
     attempt.mkdir(parents=True)
     with pytest.raises(ValueError,match='교체'):
-        with video._attempt(attempt,{}) as checkpoint:
+        with refit._exclusive(attempt) as checkpoint:
             attempt.rename(attempt.with_name('old'))
             attempt.mkdir()
             checkpoint()
     assert not list(attempt.iterdir())
+
+
+def test_recording_refit_reexports_cameras_and_only_forward_correction(tmp_path, monkeypatch):
+    """Synthetic rig, real export, revised poses and optical offsets in both readers."""
+    from contextlib import closing
+    from real2sim_builder import codex_cli
+    from real2sim_builder.calibration import markerless
+    from real2sim_builder.export import publish_recording_revision, verify_package
+    from robot_learning_workbench.robot import p2_video as video, pose_render
+    from robot_learning_workbench.robot.effective_profile import pipeline_profile
+    from robot_learning_workbench.scene_preparation import resolve_registered_pose
+    from robot_learning_workbench.ui.session_operations import execute
+    from scene_contract.effective_calibration import FILENAME, _kinematics_identity
+    from test_calibration_contract import measured_pair
+
+    workspace, project, _ = native_project(tmp_path)
+    model = project.root/project.scene['robot_model']['path']
+    cfg = measured_pair(workspace, monkeypatch, model=model)
+    bind_configuration(project.root, cfg, workspace)
+    project = Project(project.root)
+    scene = project.scene
+    mapping = configuration_mapping(cfg)
+    scene['robot_model']['mapping'] = mapping
+    for camera in scene['cameras']:
+        camera['pose']['provenance'] = 'estimated'
+    c,s = float(np.cos(.85)), float(np.sin(.85))
+    scene['cameras'][0]['pose']['value'] = [[1.,0.,0.,.05],[0.,-c,s,-.35],[0.,-s,-c,.4],[0.,0.,0.,1.]]
+    assert bind_device_joint_calibration(project, scene) is None
+    project.save_scene(scene)
+    write(project.root/'working/validation/report.json', dict(passed=False, input_signature=project.signature()))
+    parent = project.root/'exports'/'initial'
+    export_revision(project, destination=parent, allow_unvalidated=True,
+                    native_options={'initial_joint_rad':[0.]*6})
+    source = verify_package(parent)
+    assert len(list(parent.rglob('tetra.obj'))) == 1
+    assert len(list((project.root/'input/assets').rglob('tetra.obj'))) == 1
+    preserved = {item.path:sha(parent/item.path) for item in source.files}
+    recipe = tmp_path/'teleop.yaml'
+    write(recipe,real_sim_setup(workspace, project.root, parent/'scene.json', 'mujoco',
+                                calibration_configuration=cfg, enabled=False)['recipe'])
+    plan = prepare_recipe(read_recipe(recipe))
+    mapper = PrecisionMapper(mapping['profile'])
+    from robot_learning_workbench.robot.scene_render import SceneView
+    view = SceneView(parent/'scene.json','mujoco',plan.resolved_inputs['engine_config']['path'],mapper.metadata(),explicit=True)
+    rows = []
+    for i in range(24):
+        raw = dict.fromkeys(JOINTS,2047)
+        raw[JOINTS[0]] += 16*i
+        rows.append(dict(raw=raw, q=list(mapper.raw_to_observation(raw).values())))
+    with closing(pose_render.create_pose_renderer(view,tmp_path/'renderer')) as renderer:
+        def images(i,q):
+            sim = renderer.render(q)['images']
+            real = {name:image.copy() for name,image in sim.items()}
+            # The synthetic wrist lacks texture. A stripe keeps the images sharp
+            # but supplies no triangulable world landmark.
+            for image in real.values():
+                image[0:60] = 0
+                image[15:45] = 230
+            return real,sim
+        take = _teleop_take(plan,rows,images,interval_ns=1_000_000_000)
+    args = dict(project=str(project.root),scene=str(parent/'scene.json'),recording=str(take.folder))
+    monkeypatch.setattr(codex_cli, 'cached_models', lambda: [])
+    monkeypatch.setattr(codex_cli, 'snapshot', lambda: pytest.fail('unexpected CLI call'))
+    originals = {f.name:sha(f) for f in take.folder.iterdir()}
+    assert len(originals)==5 and take.progress()['seconds']==24.1
+    session = take.folder/'session-report.json'
+    intact = session.read_bytes()
+    for key in ('session_id','raw','q','stop_monotonic_ns','sim_q','render_id'):
+        damaged = json.loads(intact)
+        if key=='session_id':
+            del damaged[key]
+        elif key=='stop_monotonic_ns':
+            damaged[key] -= 1
+        elif key=='raw':
+            damaged['frames'][1]['raw'].pop('gripper')
+        elif key=='render_id':
+            damaged['frames'][1][key] = damaged['frames'][0][key]
+        else:
+            damaged['frames'][1][key][2] += .01
+        session.write_text(json.dumps(damaged))
+        with pytest.raises(ValueError):
+            video._verified(take.folder,cfg)
+    session.write_bytes(intact)
+    def refine():
+        preview = execute('session_refine_preview',args)
+        assert 'sheet' in preview, preview
+        assert {f.name for f in take.folder.iterdir()} == set(originals)|{'preview.png'}|(
+            {'refinement.html'} if (take.folder/'refinement.html').exists() else set())
+        return execute('session_refine_scene',dict(args,**preview,model=None))
+    local = refine()
+    assert local['status']=='NO_VALIDATED_GAIN' and not local['scene']
+    assert max(map(int,local['summary']['train']))<16<=min(map(int,local['summary']['holdout']))
+    assert Path(local['report']).read_text().count('data:image/png;base64,')==2
+    assert {f.name for f in take.folder.iterdir()} == set(originals)|{'refinement.html'}
+
+    # Supply a positive numerical result only. Use real camera baking, package
+    # writing and native reopening, with the recording and measurements unchanged.
+    gravity = GravityTorques(model)
+    def accepted(authored,root,temp,pairs,*,automatic_diagnostics,recorded_split,offset_seed):
+        assert automatic_diagnostics and offset_seed is None and recorded_split==(list(range(6)), [6,7,8])
+        fit = EffectiveJointCalibration(offset_rad=(.01,0.,0.,0.,0.),review_ready=True,
+            side_delta=(.001,0.,0.,0.,0.,0.),mount_translation_m=(.001,0.,0.),
+            urdf_sha256=sha(model),mapping_sha256=mapping['sha256'])
+        return fit, dict(train=[r['id'] for r in pairs[:6]],holdout=[r['id'] for r in pairs[6:]],
+            observability=dict(effective_rank=5),camera_observability=dict(effective_rank=12),
+            before=dict(side=dict(mean_px=1.),wrist=dict(mean_px=1.)),
+            after=dict(side=dict(mean_px=.5),wrist=dict(mean_px=.4)),
+            gravity_identity=_gravity_identity(gravity),kinematics_identity=_kinematics_identity(gravity),
+            signals={},overlays=None,stages=[])
+    monkeypatch.setattr(markerless,'fit_markerless',accepted)
+    assert not (project.root/'scratch').exists()
+    publication = refine()
+    assert publication['status']=='PUBLISHED' and publication['report']==local['report']
+    assert {f.name:sha(f) for f in take.folder.iterdir() if f.name!='refinement.html'} == originals
+    directory = Path(publication['scene']).parent
+    result = verify_package(directory)
+    assert len(list(directory.rglob('tetra.obj'))) == 1
+    assert next(parent.rglob('tetra.obj')).samefile(next(directory.rglob('tetra.obj')))
+    assert not (parent/'scene_memo.txt').exists() and not (directory/'scene_memo.txt').exists()
+    correction = read(directory/FILENAME)
+    revised = read(directory/'authored_scene.json')
+    with pytest.raises(ValueError):
+        publish_recording_revision(project, source, revised, dict(correction, inverse_approved=True), 'a'*64)
+    assert directory != parent and not (parent/FILENAME).exists()
+    assert not (project.root/'scratch').exists()
+    assert all(sha(parent/name) == digest for name,digest in preserved.items())
+    assert correction['inverse_approved'] is False and correction['profile']['offset_rad']==[.01,0.,0.,0.,0.]
+    assert pipeline_profile(result,configuration=cfg)[0] == directory/FILENAME
+    setup = real_sim_setup(workspace, project.root, directory/'scene.json', 'mujoco')
+    write(recipe,setup['recipe'])
+    reopened = prepare_recipe(read_recipe(recipe))
+    with pytest.raises(ValueError, match='보정'):
+        video.TeleopRecording(reopened)
+    pose = np.array(rows[2]['q'])
+    corrected = pose + np.array([.01,0.,0.,0.,0.,0.])
+    new_view = SceneView(directory/'scene.json','mujoco',reopened.resolved_inputs['engine_config']['path'],
+                         mapper.metadata(),explicit=True)
+    with closing(pose_render.create_pose_renderer(new_view,tmp_path/'reopened')) as renderer:
+        renderer.configure_device_sync(directory/FILENAME,sha(directory/FILENAME),True)
+        sample = renderer.render(pose)
+        np.testing.assert_allclose(sample['applied_sim_joint_rad'],corrected)
+        assert set(sample['images'])=={'side','wrist'}
+    fields = dict(scene=str(directory/'scene.json'), calibration_configuration=str(cfg))
+    write(recipe,dict(schema_version=1,stage='source',engine='mujoco',inputs=fields,
+                      execution=dict(episodes=1),output=dict(directory='source')))
+    source_plan = prepare_recipe(read_recipe(recipe))
+    adapter, state = pipeline_joint_adapter(source_plan)
+    assert state['enabled']
+    np.testing.assert_allclose(adapter.apply(pose), corrected)
+    from robot_learning_workbench.data.control_contract import execution_semantics
+    sealed = _p2_checkpoint(source_plan, tmp_path, monkeypatch)
+    assert sealed['execution_basis_sha256'] == execution_semantics(source_plan)
+    policy = tmp_path/'policy'
+    write(policy/'config.json',{})
+    for mode in ('observe_only', 'gripper_once', 'execute'):
+        write(recipe,dict(schema_version=1,stage='real_evaluation',inputs=dict(fields,policy=str(policy)),
+                          execution=dict(episodes=1,mode=mode,enable_motion=mode=='execute'),
+                          output=dict(directory=mode)))
+        if mode=='observe_only':
+            observed = prepare_recipe(read_recipe(recipe))
+            assert execution_semantics(observed) == sealed['execution_basis_sha256']
+            np.testing.assert_allclose(pipeline_joint_adapter(observed)[0].apply(pose),corrected)
+        else:
+            with pytest.raises(RecipeError,match='승인'):
+                prepare_recipe(read_recipe(recipe))
+    assert resolve_registered_pose(Project(project.root),directory/'scene.json','mujoco')[0] == directory/'scene.json'
+    for camera,original in zip(revised['cameras'],read(parent/'authored_scene.json')['cameras'],strict=True):
+        frame = result.scene['cameras'][camera['id']]['frame_id']
+        np.testing.assert_allclose(result.scene['frames'][frame]['T_parent_from_frame'],camera['pose']['value'])
+        expected = np.eye(4)
+        expected[0,3] = .001
+        np.testing.assert_allclose(camera['pose']['value'], original['pose']['value'] @ expected)

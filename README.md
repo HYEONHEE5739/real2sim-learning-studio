@@ -1,232 +1,37 @@
 # Real2Sim Learning Studio
 
-A Qt Workbench for building simulation scenes from real observations, collecting
-and curating demonstrations, training LeRobot policies, and evaluating them in
-simulation or with a supervised SO-101 Follower.
+SO-101로 시연을 수집하고, 실제 카메라에서 본 작업대를 시뮬레이션에 재구성한 뒤, 적은 시연을 여러 배치로 확장해 정책을 학습·평가하는 Qt 애플리케이션이다.
 
-| Package | Responsibility |
-|---|---|
-| [scene_contract](scene_contract/) | Scene package integrity, frame and calibration bindings, and shared SO-101 math |
-| [real2sim_builder](real2sim_builder/) | Scene authoring and Refit, Object Library, review evidence, and native MuJoCo/Isaac exports |
-| [robot_learning_workbench](robot_learning_workbench/) | Studio, Recipe preparation and workers, teleoperation, data generation, training, and policy evaluation |
-
-The repository ships source and configuration examples. Supply your own authorized
-Scene packages, robot assets, calibrated device, and SDK environments. The
-[external assets guide](docs/external-assets.md) records the separate inputs and
-the local evidence used by some development tests.
-
-## Start Studio
-
-Use existing Qt and backend Python environments. The local package installation
-order is `scene_contract`, `real2sim_builder`, then `robot_learning_workbench`.
-Install the optional `lerobot_policy_simvla` package if you use that policy family.
-The packages list their dependencies in their respective `pyproject.toml` files.
+**처음 실행할 때** 먼저 [외부 자산과 환경](docs/external-assets.md)을 확인한다. Qt와 백엔드에 필요한 패키지는 각각의 `pyproject.toml`에서 확인한다. 저장소 루트에서 실행한다.
 
 ```bash
-QT_PYTHON=/path/to/qt/python BACKEND_PYTHON=/path/to/backend/python \
-  WORKBENCH_WORKSPACE=/path/to/workbench_runs ./run_workbench_ui.sh
+./run_workbench_ui.sh
 ```
 
-For Isaac workflows, provision Isaac Sim and Isaac Lab and set `ISAACLAB_ROOT`
-to your existing installation when required. The launcher also supports local
-defaults when the environment variables are omitted. [Run launcher](run_workbench_ui.sh)
+다른 환경을 쓸 때는 `QT_PYTHON`과 `BACKEND_PYTHON`에 각 Python 실행 파일 경로를 지정한다. `WORKBENCH_WORKSPACE`로 작업공간을 바꿀 수 있다. 기본 위치는 저장소의 `workbench_runs/`다.
 
-## Create a Scene and train a policy
+## 이미 보정한 장치로 새 실험을 시작하려면
 
-1. In **Scene Prepare**, open a Project, select the robot rig, and add Scene
-   photos, Model References, and a memo. The Project autosaves these inputs.
-   Capture synchronized Side/Wrist and measured joint data when available.
-   Open **Scene 만들기** to start the Agent and inspect the resulting Candidate
-   report. Ready native profiles become available through the exported Revision.
-2. In **Real / Sim**, select the registered Revision and engine. Native Pose
-   reproduces the measured robot pose against the stored object layout.
-   **촬영 · 정밀 정합** selects paired evidence and starts a Refit when needed.
-   The first catalog load uses the first project's last registered Revision
-   when available. Refresh keeps the same Scene and manifest. If either
-   disappears or changes, select the Revision again.
-3. In **Workspace Pipeline**, select the Scene and **Scene 버전 (Revision)**.
-   Source Demo reads the Leader and records the simulated robot in Native
-   Physics. Set `execution.single_task` to describe the demonstration. Annotation
-   replays it and records task boundaries. Mimic / Datagen generates additional
-   episodes. Data Curation supports selection, independent splits and LeRobot
-   Dataset export. Train an installed policy and load the resulting checkpoint
-   in Sim Eval with the matching Scene and Recipe.
+1. 기존 작업공간을 그대로 연다. **Scene Prepare → 장치 설정**에서 저장한 장치를 고른다. [파일 검사](docs/local-runtime-validation.md)로 양쪽 로봇의 보정이 유효한지 확인한다.
+2. **새 프로젝트**를 만든다. 사용할 보정본을 선택하고 필요하면 **프로젝트에 적용**한다. 새 실험을 만든다는 이유로 영점을 다시 측정할 필요는 없다.
+3. **Scene Prepare**에서 사진과 여러 자세의 Side·Wrist 캡처를 모아 **Scene 만들기**로 초기 Scene을 만든다. 이때 관절 영상 보정은 넣지 않는다.
+4. **Real / Sim**에서 같은 초기 Scene을 열고 Teleop 추종 중 **녹화 시작 → 녹화 종료 · 저장**을 누른다. 녹화와 제어 종료는 별개다. 연결을 종료한 뒤 **정밀 정합 · 새 Scene 만들기**에서 분석 이미지를 검토한다. 승인한 비교 이미지만 Codex CLI로 보내거나 로컬 정합을 선택한다. 별도 검증에서 개선되면 새 버전을 발행한다.
+5. **Workspace Pipeline**에서 검토한 Scene으로 새 Source Demo를 수집한다. Annotation, Datagen, 선별, 학습, 평가를 진행한다. 같은 위치에서만 성공하면 초기 물체 좌표 분포부터 확인한다.
 
-For Source and Datagen, `num_episodes` counts **additional** episodes.
-Use `execution.resume: true` to append to the existing output, or
-`inputs.resume_dataset` to continue a compatible Native run in a new folder.
-Choose one continuation method. Legacy `episodes` and `target_successes`
-remain cumulative.
+새 결과를 만들 때는 같은 경로에 빈 폴더라도 있으면 이름을 바꿔야 한다. 기존 결과 폴더를 삭제했다면 같은 이름을 쓸 수 있다. Studio가 종료를 확인한 작업의 요약은 결과 폴더의 `execution.log`에서 확인한다. 녹화 영상과 정합 보고서는 `recordings/` 안의 같은 회차 폴더에서 확인한다. [폴더별 예시](docs/WORKBENCH_RUNS_LAYOUT.md)
 
-In **05 모델 학습**, `scratch` starts without a Workbench checkpoint.
-`finetune` loads weights from `inputs.policy` for a new training run.
-`resume` restores training state from `inputs.checkpoint`. Only the selected
-mode's model input is used. If the Recipe changes on disk after preparation,
-reload and apply it again before starting.
+## 문서 안내
 
-**Scene Prepare → Teleop** uses the saved Leader and Follower configuration.
-Choose **일반 Teleop · 직접 시야** only when you can see the arm and workspace
-directly. Confirm the prompt each time. **일반 Teleop · 카메라** requires live
-views. Neither option records a dataset or needs a Scene. The corresponding
-`capture_session` settings are `purpose: manual`, `record_control: false` and
-`direct_sight: true` only for direct supervision. **Capture · 제어 기록** keeps
-the default control recording. **Capture · 촬영만 저장** saves synchronized
-captures without a control recording. Use **Real / Sim** for a rendered comparison.
+| 궁금한 점 | 읽을 문서 |
+| --- | --- |
+| 파일 구조와 호출 순서는 어떻게 되나? | [아키텍처와 코드 읽기](docs/architecture.md) |
+| 영점과 가동 범위가 Sim에 어떻게 전달되나? | [하드웨어와 Real/Sim 보정](docs/calibration-and-feedback.md) |
+| 사진으로 Scene을 만들고 검토하려면? | [Scene 제작](docs/builder-scene-guide.md) |
+| 학습과 평가에서 어떤 값을 쓰나? | [데이터·제어·평가](docs/data-contracts.md) |
+| 무엇을 지워도 되고 언제 SHA를 확인하나? | [저장 경로와 삭제](docs/WORKBENCH_RUNS_LAYOUT.md) |
+| 모터를 움직이지 않고 확인하려면? | [로컬 검증](docs/local-runtime-validation.md) |
+| 어떤 외부 파일과 도구가 필요한가? | [외부 자산과 환경](docs/external-assets.md) |
 
-**Teleop start pose** is read-only on connection and reconnection. In Scene
-Prepare and Real / Sim, wait for a fresh preview. Press **Teleop 시작** to
-follow if all six measured gaps to the reachable target are at most 0.35 rad.
-For a larger gap on a verified memory path, press **Leader 위치로 천천히 이동**
-to move to a fixed target. **이동 중 · 정지** stops the move. After settling,
-the Follower holds its goal until you press **이동 완료 · Teleop 시작**.
-A new large gap requires a new move. Capture and recording exclude the move
-and hold. Physical slow moves remain blocked pending verified path clearance
-and per-axis drive limits. See the [start-pose contract](docs/data-contracts.md#teleop-start-pose).
+[예제 설정](examples/README.md) · [개발 작업 지침](AGENTS.md) · [서드파티 고지](THIRD_PARTY_NOTICES.md)
 
-**Data Curation → 결과 관리** lists worker history separately from available
-outputs. Select a run, then **참조 확인** to see dependencies. For eligible
-closed results use **휴지통 이동** and **원위치 복원**. Both require a verified
-owner and content fingerprint. **다시 연결** returns a manually moved original
-directory inside the workspace to its empty former location. It cannot recover
-deleted bytes. Moving a finished result to the trash releases its name for
-a new run. Use **다른 이름으로 복원…** when the old location is occupied.
-Select the new result explicitly when reusing a path.
-Unverified older runs, shared assets, captures and registered
-Scenes remain protected. Removing a result externally does not erase its history.
-
-Before a Hub download, resolve the revision to a full commit SHA. Review
-the file list before approving an upload. The Dataset uploader rebuilds
-videos for the selected frame ranges in a temporary copy, so sharing a
-local video with an excluded episode does not publish that episode.
-
-New training configurations request `policy.device: cuda`. New Sim Eval,
-Offline Validation and Real Evaluation drafts request `execution.inference_device:
-cuda:0`. Use **추론 장치** to select CPU explicitly. Older recipes with no device
-override use the checkpoint's inference preference or the previous CPU fallback.
-Check the training log and `inference_benchmark.json` for actual model and
-input devices. The renderer can use a different device.
-
-See the [Scene Prepare and Refit guide](real2sim_builder/AUTO_SCENE_FITTING.md),
-[Scene authoring contract](real2sim_builder/SCENE_AUTHORING.md),
-[Curation guide](docs/data-curation-playback.md), and
-[current Source example](examples/source-mujoco.yaml).
-
-The backend CLI can validate a Recipe's schema before you supply its actual inputs.
-Prepare verifies resolved Scene, assets and dataset identities. Relative Recipe
-paths resolve from the Recipe file.
-
-```bash
-python -B -m robot_learning_workbench.cli validate examples/source-mujoco.yaml
-python -B -m robot_learning_workbench.cli prepare /path/to/recipe.yaml \
-  --task-modules robot_learning_workbench/task_modules.yaml
-```
-
-## SO-101 calibration and Real Evaluation
-
-1. Register the device roles and robot URDF in Scene Prepare. Open
-   **4 · Calibration → 관절 보정**. Measure all six axes separately for each
-   Leader and Follower. The first sweep needs no prior LeRobot CLI calibration.
-   For the same device and role, select individual axes to recalibrate.
-2. Save the zero, move through the safe range in either order, then save the
-   range. All six rows show encoder degrees from the saved zero and retain
-   both extrema. The gripper accepts one-sided travel from zero (at least
-   5°). No opening percentage or extra angle entry is required. Existing
-   profiles keep their original scales until the joint is recalibrated.
-   The policy uses six absolute joint positions in model radians.
-3. Review the selected axes before approving the change. A successful save
-   publishes `calibration/<set_id>/<revision>/calibration.json` and derives
-   the SDK and Precision files from the same measurements. An open project
-   keeps its current binding until you choose **프로젝트에 적용**. Select a
-   matching Scene revision before connecting.
-
-Studio reads homed integer `Present_Position` values through LeRobot. For
-new sweeps each count corresponds to 2π/4095 rad, with wrap every 4096 counts.
-Torque-off calibration saves and Teleop accept readings up to 1° (11 counts)
-beyond a taught encoder-zero endpoint. Teleop requires the reading to stay
-inside the URDF limits. This tolerance never extends motor goals or applies
-to Real Evaluation. The original RAW and angle are retained. Teleoperation
-uses the Leader angle and the Follower's own calibration. Studio checks the
-quantized goal in radians and sends that integer `Goal_Position` with SDK
-normalization disabled. A successful write does not confirm physical arrival.
-
-Capture checks the peak-to-peak span of **each of the six measured angles**
-over 0.6 s before Sim/Real correction. Each span must be at most 1°. The
-stability window allows gaps up to 0.2 s. Calibration captures also require
-gaps of at most 100 ms and fresh, time-aligned Side and Wrist frames.
-
-[Calibration and visual review](docs/data-contracts.md#관절-보정과-영상-검토) ·
-[Joint data contract](docs/data-contracts.md#so-101-joint-data-contract)
-
-In **2 · Real / Sim**, select the Scene revision, **장치 · 관절 보정**
-and **오차 보정** independently. To collect an uncorrected pair, choose
-**끄기**, connect, check both views, start Teleop and press **오차 보정용 20초 녹화**.
-Finishing or cancelling the recording leaves Teleop running.
-Use **경로 복사** and the [local P2 review commands](docs/data-contracts.md#기존-scene에서-오차-보정용-영상-만들기).
-Only an explicit image approval sends the selected fit sheet. A cached
-response can resume locally. Approval saves a separate calibration.
-Sealing a Scene and approving inverse commands are separate options.
-Recorded Sim poses already use model radians.
-
-| Real Evaluation mode | Behavior |
-|---|---|
-| `observe_only` | Reads Follower feedback and cameras, runs policy inference, and displays command previews. |
-| `gripper_once` | Requires an explicit `max_gripper_delta_raw` and separate approval of the exact proposal. Keeps `enable_motion: false`. Sends at most one gripper goal, with no arm or torque writes. |
-| `execute` | Requires `enable_motion: true`, a matching Scene and Precision command mapping, and explicit on-site workspace and emergency-stop confirmation for each attempt. Requires valid observations and bounded policy targets. A stop request or timeout interrupts command delivery. |
-
-Both physical policy modes require an active P2 profile with explicit inverse
-approval, including when a legacy recipe is opened. Use `observe_only` to
-review a preview without commanding motion.
-
-Real Evaluation uses the undistorted Side/Wrist image grid, applies forward
-correction to the measured state, and applies the inverse and approved joint
-limits to policy targets. Execute further checks tracking, per-step change and
-speed at dispatch. Run in observation mode when checking a new setup and use
-execute only after verifying the workspace, device mapping and stop controls.
-[Recipe checks](robot_learning_workbench/src/robot_learning_workbench/recipe.py#L327) ·
-[Execution approval and control](robot_learning_workbench/src/robot_learning_workbench/robot/live.py#L275)
-
-In **Real Evaluation → 평가 방식**, **Base Rollout** runs for a duration and
-keeps diagnostics only. New drafts start with motion disabled. For example,
-use this execution block with your existing validated inputs and a new output.
-
-```yaml
-execution:
-  strategy: base
-  duration_s: 20
-  mode: observe_only
-  enable_motion: false
-  inference_device: cuda:0
-```
-
-Keep the task instruction for language policies. **Episode Evaluation**
-uses `strategy: episodic`, `episodes` and optional `max_frames` / `timeout_s`
-instead of `duration_s`. Existing recipes without `strategy` retain this
-behavior. Save with →, discard with ← and end with Esc. Wait for confirmed
-stop before rearranging the scene. Motion requires fresh approval for each
-episode. In execute mode `inference_timeout_s` is the maximum usable inference
-time (default 0.1 s, maximum 0.2 s). A 100 ms performance warning never
-extends the deadline. Expired actions are discarded, and recovery is bounded.
-
-The first approval prompt follows device connection, policy warmup and input
-revalidation. Starting another attempt requests preparation. Confirm only
-the fresh prompt for that attempt. If the command journal is lost, check the
-physical stop state on site. Run history alone cannot confirm a stop.
-
-## Code and verification
-
-- [Project deep dive](docs/PROJECT_DEEP_DIVE.md) and
-  [Builder / Workbench code map](docs/BUILDER_WORKBENCH_LAYOUT.md)
-- [Track 1 and Track 2 refactoring report](docs/audit/REFACTORING_REPORT.md) and
-  [saved Phase 1–5 verification](docs/reviews/phase1-5-verification/README.md)
-- [What the historical checks measured](docs/preimplementation-checks.md) ·
-  [How to read older demonstrations and their resume records](docs/preimplementation-checks.md#demonstration-data-compatibility)
-- [Offline focused verification](.agents/skills/verify-real2sim/SKILL.md)
-
-A native package readiness result establishes the checks recorded for its engine
-and mode. Runtime physics behavior, independent camera accuracy, and successful
-real-world rollouts each require their own evidence.
-
-## Licensing
-
-See [third-party notices](THIRD_PARTY_NOTICES.md) for included licenses and
-attribution. Scene asset redistribution requires separate provenance review.
+자동 보정의 실물 정확도와 정책 성공률은 실제로 선택한 장치와 장면에서 따로 측정한다. 시뮬레이션 결과를 실물 실험 성적으로 표시하지 않는다.

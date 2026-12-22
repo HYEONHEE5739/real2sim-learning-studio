@@ -4,6 +4,7 @@ USD uses installed Sdf/UsdUtils; XML uses declared include/mesh/texture filename
 No lookup in the original workspace, engine startup, device or Dataset services.
 """
 import copy
+import fcntl
 import json
 import os
 import re
@@ -378,12 +379,6 @@ def _source_revision_package(project, source_revision):
     if source_revision and source_revision.get('execution') != 'saved_scene':
         from dataclasses import asdict
         source_path = source_revision.get('path')
-        if source_path is None and source_revision.get('execution') == 'published_package':
-            identity = source_revision['identity']
-            matches = [row['path'] for row in project.info.get('execution_packages', ())
-                       if all(row.get(key) == value for key, value in identity.items())]
-            if len(matches) == 1:
-                source_path = matches[0]
         if not source_path:
             raise ExportError('INPUT_CHANGED', 'source_revision', 'Registered Refit source Package is unavailable')
         source = verify_package(local_path(project.root, source_path))
@@ -512,14 +507,22 @@ def _seal_revision(staging, destination):
     for p in staging.rglob('*'):
         if p.is_file():
             with p.open('rb') as stream:os.fsync(stream.fileno())
-    if destination.exists():raise ExportError('OUTPUT_EXISTS',str(destination),'destination appeared during export')
-    os.rename(staging,destination)
+    # Lock only publication. The kernel releases the lock if a writer dies.
+    directory = os.open(destination.parent, os.O_RDONLY)
     try:
-        directory=os.open(destination.parent,os.O_RDONLY)
-        try:os.fsync(directory)
-        finally:os.close(directory)
-    except OSError as error:
-        raise ExportError('EXPORT_STATE_UNKNOWN',str(destination),'published package exists; directory durability was not confirmed; inspect this destination before retrying',effect='unknown') from error
+        try:
+            fcntl.flock(directory, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as error:
+            raise ExportError('OUTPUT_BUSY', str(destination.parent), '발행 중입니다. 잠시 후 다시 시도하세요.') from error
+        if os.path.lexists(destination):
+            raise ExportError('OUTPUT_EXISTS', str(destination), '이미 있는 이름입니다. 다른 Scene 경로를 선택하세요.')
+        os.rename(staging, destination)
+        try:
+            os.fsync(directory)
+        except OSError as error:
+            raise ExportError('EXPORT_STATE_UNKNOWN',str(destination),'published package exists; directory durability was not confirmed; inspect this destination before retrying',effect='unknown') from error
+    finally:
+        os.close(directory)
 
 
 def _selection(project, update):
@@ -539,19 +542,25 @@ def _selection(project, update):
     return selected
 
 
-def _verify_calibration_selection(project, update, package):
+def _verify_calibration_selection(project, update, package, *, scene_fit=None):
     from scene_contract.calibration_set import reference
-    from scene_contract.effective_calibration import FILENAME
+    from scene_contract.effective_calibration import scene_correction
     from scene_contract.so101 import PrecisionMapper, capture_coordinate_profile, mapper_from_scene
     from .device_calibration import portable_mapping
 
     selected = _selection(project, update)
     mapping = portable_mapping(PrecisionMapper(selected['roles']['follower']['profile']).metadata())
     observed = mapper_from_scene(package, 'follower_mapping', role='follower', phase='device_observation')
-    effective_sha = next((file.sha256 for file in package.files if file.path == FILENAME), None)
+    correction = scene_correction(package.files)
+    effective_sha = correction[1] if correction else None
+    if scene_fit is not None:
+        from scene_contract.package import read_verified_file
+        if selected.get('effective') or not correction or json.loads(read_verified_file(package, correction[0])) != scene_fit:
+            raise ValueError('Scene correction differs from the fitted parameters')
+    elif selected.get('effective_sha256') != effective_sha:
+        raise ValueError('Scene correction differs from the selected calibration')
     if (package.scene['validation'].get('calibration_set') != reference(selected)
-            or capture_coordinate_profile(observed.profile) != mapping['profile']
-            or selected.get('effective_sha256') != effective_sha):
+            or capture_coordinate_profile(observed.profile) != mapping['profile']):
         raise ValueError('Published Scene differs from the selected Follower or P2 revision')
     if 'follower_command' in package.calibration['records']:
         inverse = mapper_from_scene(package, 'follower_command', role='follower', phase='device_command')
@@ -718,7 +727,7 @@ def publish_calibration_revision(project, source_package, *, destination, source
             raise ValueError('Project or parent Scene changed during calibration')
         _seal_revision(staging, destination)
         try:
-            register_export(project, destination, project_update=project_update)
+            register_export(project, destination, project_update=project_update, just_published=True)
         except BaseException:
             os.rename(destination, staging)
             raise
@@ -727,18 +736,19 @@ def publish_calibration_revision(project, source_package, *, destination, source
 
 def export_revision(project,*,destination,candidate=None,calibration=None,required_files=(),engine_sources=None,
                     scene_id=None,revision=None,allow_unvalidated=False,isaac_robot_asset=None,mujoco_robot_asset=None,asset_resolutions=None,
-                    native_options=None, structural_draft=False):
+                    native_options=None, structural_draft=False, scene_fit=None):
     """Publish a new revision only after file/closure checks; never replace originals.
 
     Inputs are project-owned edit data or explicit read-only source files. Calibration
     is S02 declaration data: no fitter, encoder, residual or hardware command runs.
     """
     from .project import Candidate
+    if os.path.lexists(destination):
+        raise ExportError('OUTPUT_EXISTS', str(destination), '이미 있는 이름입니다. 다른 Scene 경로를 선택하세요.')
     destination=Path(destination).resolve();scene_id=scene_id or project.info['id'];revision=revision or destination.name
     native_options=dict(native_options or{})
     if set(native_options)-{'mapping','initial_joint_rad'}:raise ValueError('Unknown native execution option')
     if engine_sources:raise ExportError('ENGINE_SOURCE_UNSUPPORTED','engine_sources','replacement native assets require separately verified bindings; use the Builder Native exporters')
-    if destination.exists():raise ExportError('OUTPUT_EXISTS',str(destination),'new Revision destination required')
     if (project.read_only and destination.is_relative_to(project.root)) or project.root.is_relative_to(destination) or destination==project.root:raise ExportError('OUTPUT_CONFLICT',str(destination),'must not contain/replace input project')
     source_revision = None
     if candidate is not None:
@@ -776,9 +786,15 @@ def export_revision(project,*,destination,candidate=None,calibration=None,requir
     if report.get('input_signature')!=signature:raise ExportError('INPUT_CHANGED','report','stale validation/evidence signature')
     if not report.get('passed') and not allow_unvalidated:raise ExportError('VALIDATION_REQUIRED','report','explicit unvalidated review export required')
     destination.parent.mkdir(parents=True,exist_ok=True);staging=destination.parent/('.building-'+uuid.uuid4().hex);staging.mkdir()
-    lock_path=destination.parent/('.'+destination.name+'.export.lock');lock=None
     try:
-        lock=lock_path.open('x');copied={};derivations=[];working=copy.deepcopy(scene)
+        copied={};derivations=[];working=copy.deepcopy(scene)
+        # Reserve the complete URDF layout before individual mesh references.
+        # Relative mesh paths are part of the calibrated model bytes.
+        model_path=None
+        if working.get('robot_model'):
+            source=local_path(project.root,working['robot_model']['path'])
+            if sha(source)!=working['robot_model']['model_sha256']:raise ExportError('INPUT_CHANGED','robot_model','source model bytes changed')
+            target=copy_native_asset(source,staging,copied=copied,report=derivations);model_path=target.relative_to(staging).as_posix();working['robot_model']['path']=model_path
         for asset in working['assets'].values():
             source=local_path(project.root,asset['path']);target=copy_native_asset(source,staging,copied=copied,report=derivations)
             asset['path']=target.relative_to(staging).as_posix();asset['sha256']=sha(target)
@@ -799,11 +815,6 @@ def export_revision(project,*,destination,candidate=None,calibration=None,requir
             if sha(source)!=config['sha256']:raise ExportError('INPUT_CHANGED',config['path'],'reconstruction configuration changed')
             target=copy_native_asset(source,staging,copied=copied,report=derivations)
             config['path']=target.relative_to(staging).as_posix()
-        model_path=None
-        if working.get('robot_model'):
-            source=local_path(project.root,working['robot_model']['path'])
-            if sha(source)!=working['robot_model']['model_sha256']:raise ExportError('INPUT_CHANGED','robot_model','source model bytes changed')
-            target=copy_native_asset(source,staging,copied=copied,report=derivations);model_path=target.relative_to(staging).as_posix();working['robot_model']['path']=model_path
         explicit=tuple(required_files) or tuple(project.info.get('export_dependencies',()))
         required=[]
         for file in explicit:
@@ -946,13 +957,26 @@ def export_revision(project,*,destination,candidate=None,calibration=None,requir
         write(staging/'authored_scene.json',working)
         if joint_profile := working.get('reconstruction_state', {}).get('device_joint_calibration'):
             _write_effective(staging, joint_profile, selected_calibration)
+        elif scene_fit is not None:
+            from scene_contract.effective_calibration import _mapping_identity, joint_profile as read_profile
+            from .calibration.markerless import recording_issue
+            fit = read_profile(scene_fit)
+            if issue := recording_issue(fit, scene_fit['scene_fit']):
+                raise ValueError(issue)
+            if (not selected_calibration or scene_fit.get('inverse_approved') is not False
+                    or scene_fit['mapping_identity'] != _mapping_identity(scene['robot_model']['mapping'])
+                    or any(fit.sag_rad_per_nm) or not all(k == 1. for k in fit.scale)):
+                raise ValueError('Automatic Scene correction must be a verified forward-only fit')
+            scene_fit = dict(scene_fit, camera_sha256=selected_calibration['input_sha256']['camera_config'])
+            _write_effective(staging, scene_fit, None)
         from .evidence import scene_memo
         memo=scene_memo(project)
         if memo['sha256']!=signature['scene_memo_sha256']:raise ExportError('INPUT_CHANGED','scene_memo','Scene memo changed while exporting')
-        (staging/'scene_memo.txt').write_bytes(memo['text'].encode('utf-8'))
-        memo_record={'path':'scene_memo.txt','sha256':memo['sha256'],'saved':memo['saved']}
-        provenance = {'scene_memo':memo_record,'candidate':candidate,'input_signature':signature,'validation':report,
+        provenance = {'candidate':candidate,'input_signature':signature,'validation':report,
                       'calibration_execution':'declarations_only; no parameter application'}
+        if memo['text']:
+            (staging/'scene_memo.txt').write_bytes(memo['text'].encode('utf-8'))
+            provenance['scene_memo'] = dict(path='scene_memo.txt', sha256=memo['sha256'], saved=True)
         if selected_calibration:
             provenance.update(calibration_set=spec['validation']['calibration_set'], project_id=project.info['id'])
         else:
@@ -974,13 +998,108 @@ def export_revision(project,*,destination,candidate=None,calibration=None,requir
             write(staging/'scene.json',spec);_manifest(staging)
         package = _verify_native_profiles(staging, spec, native_options, project.scene_evidence(scene)['images'])
         if selected_calibration:
-            _verify_calibration_selection(project, {'device_configuration':project.info['device_configuration']}, package)
+            _verify_calibration_selection(project, {'device_configuration':project.info['device_configuration']}, package,
+                                          scene_fit=scene_fit)
+        if scene_fit is not None and source_revision:
+            parent = _source_revision_package(project, source_revision)
+            # Both manifests are verified. Share immutable payloads only after
+            # all writers and engine probes have finished with the new package.
+            payloads = {f.path: f.sha256 for f in parent.files if f.path.startswith(('assets/', 'objects/'))}
+            for item in package.files:
+                if payloads.get(item.path) == item.sha256:
+                    target = local_path(staging, item.path)
+                    target.unlink()
+                    os.link(local_path(parent.root, item.path), target)
+            previous = read(parent.root/'execution_profiles.json')
+            for engine, modes in previous.items():
+                for mode in modes:
+                    state = package.scene['validation']['native_readiness'][engine]
+                    if state[mode] != 'READY':
+                        raise ValueError(f'{engine} {mode} 정합 후 재검증 실패: {state["needs"]}')
         if project.signature(scene)!=signature:raise ExportError('INPUT_CHANGED','project','input changed while exporting')
         _seal_revision(staging, destination)
         if not project.read_only:
             from .registration import register_export
-            register_export(project,destination)
+            try:
+                register_export(project, destination, just_published=True)
+            except BaseException:
+                if scene_fit is not None and source_revision:
+                    os.rename(destination, staging)
+                raise
         return package.identity
     finally:
-        if lock is not None:lock.close();lock_path.unlink(missing_ok=True)
         if staging.exists():shutil.rmtree(staging)
+
+
+def publish_recording_revision(project, source, corrected, correction, recording_sha256):
+    """Re-export from the uncorrected package so optical changes reach both engines."""
+    from contextlib import suppress
+    from dataclasses import asdict
+    from scene_contract.effective_calibration import scene_correction
+    from scene_contract.package import read_verified_file
+    from .candidate import Candidate, exclusive
+    from .calibration.markerless import _camera_locked
+
+    if (source.root.parent != project.root/'exports' or source.identity.scene_id != project.info['id']
+            or scene_correction(source.files) or correction.get('inverse_approved') is not False):
+        raise ValueError('정합은 현재 프로젝트의 무보정 초기 Scene에서만 시작합니다.')
+    original = json.loads(read_verified_file(source, 'authored_scene.json'))
+    desired = copy.deepcopy(original)
+    sensors = {c['id']: c for c in corrected['cameras']}
+    for camera in desired['cameras']:
+        if camera['id'] in ('side', 'wrist') and not _camera_locked(camera):
+            for field in ('pose', 'calibration_quality'):
+                if field in sensors[camera['id']]:
+                    camera[field] = sensors[camera['id']][field]
+    if desired != corrected:
+        raise ValueError('영상 정합은 훈련 카메라의 외부 자세만 변경할 수 있습니다.')
+    # A new candidate inherits assets from the exact registered revision. The
+    # source's estimated projections and fitting inputs are not new observations.
+    for asset in [*original['assets'].values(), original['robot_model']]:
+        path = local_path(source.root, asset['path'])
+        asset['path'] = path.relative_to(project.root).as_posix()
+    for key in ('derived_observations', 'reconstruction_observations', 'view_registrations',
+                'camera_predictions', 'reconstruction_configuration'):
+        original.pop(key, None)
+    original['reconstruction_state']['input_image_ids'] = []
+    target = dict(original, cameras=corrected['cameras'])
+    parent = asdict(source.identity)
+    from datetime import datetime
+    identifier = datetime.now().strftime('refined_%Y%m%d_%H%M%S_%f')[:-3]
+    directory = project.root/'exports'/identifier
+    revision = dict(identity=parent, execution='published_package',
+                    path=source.root.relative_to(project.root).as_posix(),
+                    scene_sha256=sha(source.root/'authored_scene.json'))
+    previous = json.loads(read_verified_file(source, 'execution_profiles.json'))
+    from scene_contract.so101 import mapper_from_scene
+    mapper = mapper_from_scene(source, 'follower_mapping', role='follower', phase='device_observation')
+    options = dict(initial_joint_rad=previous['mujoco']['pose']['initial_joint_rad'], mapping=mapper.metadata())
+    required = [dict(source=str(local_path(source.root, path)), usage='identity_evidence'
+                     if path.startswith('evidence/') else 'runtime')
+                for path in source.scene['robot']['required_files']]
+    with exclusive(project):
+        scratch = project.root/'scratch/agent'
+        created = [p for p in (scratch, scratch.parent) if not p.exists()]
+        candidate = Candidate.create(project, identifier, source_scene=original, source_revision=revision)
+        # This private candidate only checks the edit scope. Keep the exported
+        # Scene and its evidence, not a second editable copy for every recording.
+        identity = candidate.root.stat()
+        parents = [(p,p.stat()) for p in created]
+        try:
+            candidate.save(target)
+            # This is a cross-validated visual fit, never an independent physics
+            # certification. Publish for explicit selection, not as the current Scene.
+            write(candidate.root/'metrics.json', dict(input_signature=project.signature(target),
+                passed=False, scope='Real/Sim recording', source_scene=parent, recording_sha256=recording_sha256,
+                independent_verification=False, physics_steps=0, images=[], scene_fit=correction['scene_fit']))
+            export_revision(project, destination=directory, candidate=identifier,
+                            native_options=options, required_files=required,
+                            allow_unvalidated=True, scene_fit=correction)
+        finally:
+            if candidate.root.is_dir() and os.path.samestat(candidate.root.lstat(), identity):
+                shutil.rmtree(candidate.root)
+            for path, owner in parents:
+                with suppress(OSError):
+                    if os.path.samestat(path.lstat(), owner):
+                        path.rmdir()
+    return directory

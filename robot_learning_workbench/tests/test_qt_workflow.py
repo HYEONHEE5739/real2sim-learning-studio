@@ -6,7 +6,6 @@ import pytest
 import subprocess
 import sys
 
-from checkpoint_fixture import official_checkpoint
 from pathlib import Path
 from robot_learning_workbench import run
 from test_qt_shell import UI
@@ -91,7 +90,11 @@ for panel in (source,evaluate):
     doc = panel.editor.data()
     assert doc['inputs']['calibration_configuration']==options[0]['path']
     assert not {'device_profile','calibration_profile','p2_configuration','camera_config'} & doc['inputs'].keys()
-    assert p2.isEnabled() and doc['execution']['device_effective_enabled'] is False
+    assert p2.isEnabled() and doc['execution']['device_effective_enabled'] is True
+    assert p2.currentText() == 'Scene 보정 자동 선택'
+    p2.setCurrentIndex(p2.count()-1)
+    p2.activated.emit(p2.currentIndex())
+    assert panel.editor.data()['execution']['device_effective_enabled'] is False
     p2.setCurrentIndex(1)
     p2.activated.emit(1)
     doc = panel.editor.data()
@@ -100,7 +103,7 @@ for panel in (source,evaluate):
     calibration.setCurrentIndex(2)
     calibration.activated.emit(2)
     assert 'p2_configuration' not in panel.editor.data()['inputs']
-    assert panel.editor.data()['execution']['device_effective_enabled'] is False
+    assert panel.editor.data()['execution']['device_effective_enabled'] is True
     panel.set_busy(True)
     assert not calibration.isEnabled() and not p2.isEnabled()
 assert evaluate.editor.data()['inputs']['scene'] == scene
@@ -526,7 +529,8 @@ old=root/'original.json';cfg={'policy':{'type':'act','device':'cpu','chunk_size'
 old.write_text(json.dumps(cfg));dialog=TrainingJsonDialog(p);dialog.load(old)
 new=root/'saved.json';QFileDialog.getSaveFileName=lambda *args,**kw:(str(new),'')
 dialog.save();saved=json.loads(new.read_text())
-assert all(saved[k]==v for k,v in cfg.items())and json.loads(old.read_text())==cfg
+assert saved['policy']==dict(cfg['policy'],push_to_hub=False)
+assert all(saved[k]==v for k,v in cfg.items() if k!='policy') and json.loads(old.read_text())==cfg
 assert saved['dataset']['root']==str(root/'dataset')and saved['output_dir']==p.editor.data()['output']['directory']and saved['resume']is False
 assert p.editor.data()['inputs']['training_config']==str(new)and p.editor.dirty
 new=root/'scratch.json'
@@ -615,7 +619,7 @@ for stage in ('source','datagen','real_evaluation'):
  if stage=='source':
     assert 'Leader' in note
     settings.joint_correction.click()
-    assert 'Sim / Real 오차 보정 꺼짐' in settings.revision_note.text()
+    assert 'Real/Sim 보정 캘리브레이션 꺼짐' in settings.revision_note.text()
     settings.joint_correction.click()
  elif stage=='datagen':
     assert '추가 변환 없음' in note
@@ -658,9 +662,9 @@ def test_prepared_scene_calibration_note_describes_the_selected_mode():
         assert 'abcdefgh/r12' in label and meaning in label
     inputs.pop('device_effective_calibration')
     plan['effective_settings'] = {'execution': {'mode': 'observe_only'}}
-    assert 'Sim / Real 오차 보정 미적용' in prepared_scene_log(plan) and '전송 없음' in prepared_scene_log(plan)
+    assert 'Real/Sim 보정 캘리브레이션 미적용' in prepared_scene_log(plan) and '전송 없음' in prepared_scene_log(plan)
     plan['effective_settings']['execution']['device_effective_enabled'] = False
-    assert 'Sim / Real 오차 보정 꺼짐' in prepared_scene_log(plan) and '전송 없음' in prepared_scene_log(plan)
+    assert 'Real/Sim 보정 캘리브레이션 꺼짐' in prepared_scene_log(plan) and '전송 없음' in prepared_scene_log(plan)
     inputs['source_dataset'] = {'path':'recorded'}
     assert '기록 재생' in prepared_scene_log(dict(plan, stage='source'))
 
@@ -786,28 +790,24 @@ p.timer.stop();p.close()
 
 # Policy paths
 
-ROOT=Path(__file__).resolve().parents[2]
-
-MODEL=official_checkpoint(ROOT/'docs/evidence/architecture-completion/final-workspace/policy/act-resume/checkpoints/000004')
-
 def test_qt_script_selector_keeps_root_and_leaf_without_backend_imports(tmp_path):
-    from test_qt_shell import UI
-    code='''
+    qt('''
 import sys
 from pathlib import Path
 from PyQt6.QtWidgets import QApplication,QFileDialog
 from robot_learning_workbench.ui.workflow import WorkflowPage
 app=QApplication([]);p=WorkflowPage('offline_validation',sys.executable,'modules');p.editor.path=Path(sys.argv[1])/'r.yaml'
-for path in (Path(sys.argv[2]),Path(sys.argv[2])/'pretrained_model'):
+model = Path(sys.argv[1])/'checkpoints/000004/pretrained_model'
+model.mkdir(parents=True)
+(model/'config.json').write_text('{"type":"act"}')
+for path in (model.parent, model):
  QFileDialog.getExistingDirectory=lambda *a,**kw:str(path)
  p.settings.choose_input('policy')
  assert p.editor.data()['inputs']['policy']==str(path)
  assert p.settings.selectors['policy'].toolTip()==str(path)
 assert not any(n in sys.modules for n in ('torch','lerobot','mujoco','isaaclab'))
 p.timer.stop();p.close()
-'''
-    result=subprocess.run([UI,'-B','-c',code,str(tmp_path),str(MODEL)],env=dict(os.environ,QT_QPA_PLATFORM='offscreen'),capture_output=True,text=True)
-    assert result.returncode==0,result.stderr
+''', tmp_path)
 
 
 # Step command conflicts
@@ -983,7 +983,7 @@ p.settings.yaml_button.click();app.processEvents();dialog=p.settings.yaml_dialog
 assert dialog.isVisible()and p.editor.window() is dialog and p.settings.layout().indexOf(p.editor)==-1
 document=p.editor.text.document();header,body=p.editor.text.toPlainText().split('schema_version:',1)
 assert header.startswith('# Source Demo 사용 안내') and 'resume' in header
-assert 'scene.json' in header and 'red_block' in header
+assert 'scene.json' in header and 'task_object' in header
 assert 'placement.fixed_xy' in header and 'placement.random_workspace' in header
 assert '#' not in body
 comment=document.firstBlock().layout().formats()[0].format.foreground().color()
@@ -1012,7 +1012,7 @@ p.timer.stop();p.close()
     assert doc.spec.execution['num_episodes'] == 3
     assert doc.spec.execution['device_effective_enabled'] is False
 
-def test_source_recipe_guide_refreshes_saved_comments_without_editing_file(tmp_path):
+def test_source_recipe_guide_preserves_saved_comments_without_editing_file(tmp_path):
     ui_restoration_qt('''
 from pathlib import Path
 import sys
@@ -1020,21 +1020,19 @@ import yaml
 from PyQt6.QtWidgets import QApplication
 from robot_learning_workbench.ui.jobs import BackendJob
 from robot_learning_workbench.ui.source_page import SourcePage
-from robot_learning_workbench.ui.source_settings import SOURCE_RECIPE_GUIDE
 BackendJob.start=lambda *args,**kwargs:None
 app=QApplication([]);root=Path(sys.argv[1]);page=SourcePage('/no/worker','modules',root)
 current=page.settings.default_script()
-_,body=current.split('schema_version:',1)
-old_guide=SOURCE_RECIPE_GUIDE.split('# schema_version과 stage는',1)[0]
-old_guide+='# schema_version, stage, objects, functions는 기본값으로 둡니다.\\n\\n'
+guide,body=current.split('schema_version:',1)
+custom='# Source Demo 사용 안내\\n# 사용자가 수정한 안내\\n'
 body='# 나의 배치 메모\\nschema_version:'+body
-for name,header in (('legacy',old_guide),('plain',''),('current',SOURCE_RECIPE_GUIDE)):
+for name,header in (('custom',custom),('plain',''),('current',guide)):
     path=root/(name+'.yaml')
     original=header+body
     path.write_text(original)
     page.settings.load_script(path)
     displayed=page.editor.text.toPlainText()
-    assert displayed==SOURCE_RECIPE_GUIDE+body,name
+    assert displayed==(header or guide)+body,name
     assert displayed.count('# Source Demo 사용 안내')==1
     assert page.editor.data()==yaml.safe_load(original)
     assert not page.editor.dirty and path.read_text()==original
@@ -1049,6 +1047,63 @@ page.start_run()
 assert not requests and page.ready is None
 page.timer.stop();page.close()
 ''',tmp_path)
+
+
+def test_script_save_as_preserves_relative_inputs_and_occupied_output_name(tmp_path, monkeypatch):
+    qt('''
+from pathlib import Path
+import sys, yaml
+from PyQt6.QtWidgets import QApplication, QComboBox, QFileDialog
+from robot_learning_workbench.ui.jobs import BackendJob
+from robot_learning_workbench.ui.pipeline_scripts import rebase_paths
+from robot_learning_workbench.ui.source_settings import SourceSettings
+
+app = QApplication([])
+root = Path(sys.argv[1])
+BackendJob.start = lambda *a, **kw: None
+engine = QComboBox()
+engine.addItem('mujoco')
+panel = SourceSettings(sys.executable, root, engine)
+base = root/'recipes'
+base.mkdir()
+link = base/'demo'
+link.symlink_to(root/'missing')
+source = base/'original.yaml'
+data = panel.editor.data()
+data['inputs'] = {'scene':'../scene','engine_config':'./engine.yaml'}
+data['execution']['single_task'] = 'Pick up the block.'
+data['output'] = {'directory':'demo'}
+original = yaml.safe_dump(data)
+source.write_text(original)
+panel.load_script(source)
+buffer = panel.editor.text.toPlainText()
+target = root/'saved'/'taken.yaml'
+target.parent.mkdir()
+target.symlink_to(root/'nowhere')
+errors = []
+panel.error.connect(errors.append)
+QFileDialog.getSaveFileName = lambda *args: (str(target), '')
+assert not panel.save_and_apply()
+assert '이미 있는 이름입니다' in errors[-1] and str(target) in errors[-1]
+assert target.is_symlink() and not (root/'nowhere').exists()
+assert panel.editor.text.toPlainText() == buffer and not panel.editor.dirty
+target = root/'saved'/'trial.yaml'
+assert panel.save_and_apply()
+saved = yaml.safe_load(target.read_text())
+assert saved['inputs'] == {'scene':str(root/'scene'),'engine_config':str(base/'engine.yaml')}
+assert saved['output']['directory'] == str(link) and link.is_symlink()
+assert source.read_text() == original and not (root/'missing').exists()
+other = dict(inputs=dict(datasets=['../a','b','hf://fixture/data'], revision='hash'))
+assert rebase_paths(other, base)['inputs'] == dict(datasets=[str(root/'a'),str(base/'b'),'hf://fixture/data'], revision='hash')
+''', tmp_path)
+    doc = run.read_recipe(tmp_path/'saved/trial.yaml')
+    output = tmp_path/'recipes/demo'
+    monkeypatch.setattr(run.subprocess, 'Popen', lambda *a, **kw: pytest.fail('occupied output launched a worker'))
+    with pytest.raises(run.RunError, match='이미 있는 이름입니다') as caught:
+        run.start(run.StartRequest('save-as', doc.path, doc.sha256, 'source', output))
+    assert str(output) in str(caught.value)
+    assert not (output.parent/'.workbench-runs').exists()
+
 
 def test_source_voice_follows_worker_reset_retry_and_durable_save(tmp_path):
     ui_restoration_qt('''
@@ -1782,8 +1837,13 @@ assert len(pins['policy']['sha256']) == 64
 publish('B')
 reopened = PipelineSettings('offline_validation', sys.executable, root, QComboBox())
 reopened.load_script(source)
-assert not reopened.save_and_apply() and source.read_bytes() == old
+buffer = reopened.editor.text.toPlainText()
+assert not reopened.save_and_apply()
+assert reopened.editor.text.toPlainText() == buffer and not reopened.editor.dirty
 assert yaml.safe_load(target.read_bytes())['input_identities'] == pins
+target = root/'next.yaml'
+assert reopened.save_and_apply() and source.read_bytes() == old
+assert yaml.safe_load(target.read_bytes())['input_identities']['dataset']['generation'] == 'B'
 QFileDialog.getExistingDirectory = lambda *args: str(dataset)
 reopened.choose_input('dataset')
 assert reopened.editor.data()['input_identities']['dataset']['generation'] == 'B'
@@ -1809,8 +1869,7 @@ engine.addItem('mujoco')
 panel = SourceSettings(sys.executable, root, engine)
 output = root/'source/demo'
 output.mkdir(parents=True)
-_atomic(output/'run.json', dict(kind='native_run', dataset_id='d', metadata_file='provenance.json.gz'))
-(output/'provenance.json.gz').write_bytes(b'fixture')
+_atomic(output/'run.json', dict(kind='native_run', dataset_id='d', metadata={}))
 journal = root/'source/.workbench-runs/B'
 journal.mkdir(parents=True)
 _atomic(journal/'run.json', dict(status='completed', phase='terminal', run_id='B'))
@@ -2042,3 +2101,76 @@ assert len(sent)==1 and sent[0]['kind']=='gripper_approve'
 assert sent[0]['payload']==dict(target_raw=25,proposal_sha256=fingerprint(new),supervised=True,clear=True,stop_ready=True)
 assert sent[0]['episode_id']=='gripper-once'
 ''',tmp_path)
+
+
+def test_finished_result_reopens_without_worker_and_does_not_follow_reused_name(tmp_path):
+    qt("""
+import sys, yaml, shutil
+from pathlib import Path
+from PyQt6.QtWidgets import QApplication,QFileDialog
+from robot_learning_workbench import run
+from robot_learning_workbench.ui.paths import run_result_path
+from robot_learning_workbench.ui.workflow import WorkflowPage
+app=QApplication([]);root=Path(sys.argv[1]);output=root/'output';output.mkdir()
+page=WorkflowPage('annotation','/no/worker','modules')
+recipe=dict(schema_version=1,stage='annotation',engine='mujoco',inputs={'dataset':'./source'},
+            execution={'mode':'auto'},functions={'acceptance':{'function':'pick_place.annotation',
+            'params':{'object':'red','target':'cup'}}},output={'directory':'./output'})
+summary=dict(status='completed',stage='annotation',run_id='old',recipe_path=str(root/'script.yaml'),
+             saved_yaml={'recipe':yaml.safe_dump(recipe)},progress={},exit_code=0,
+             completed_episodes=2,log='saved message')
+def publish(run_id):
+    run._atomic(output/'execution.log', dict(summary, schema='studio.execution/1', phase='terminal',
+        run_id=run_id, output_generation=run_id, output_file_identity=list(run._path_identity(output))))
+publish('old')
+def unexpected(*args, **kwargs):
+    raise AssertionError('archived result must not use the journal')
+run.read_status=run.read_events=run.select_preview_env=unexpected
+QFileDialog.getExistingDirectory=lambda *a,**k:str(output)
+calls=[]
+page.job.start=lambda op,**kw:calls.append(op)
+page.reopen_run()
+assert page.handle and page.handle['archived'], page.state.text()
+assert not page.timer.isActive() and page.editor.path is None
+assert page.editor.data()['inputs']['dataset']==str(root/'source')
+assert 'saved message' in page.log.toPlainText()
+assert page.outcome['completed_episodes']==2
+assert calls in ([],['catalog'])
+if calls:
+    page.job_finished({'ok':True,'result':{'inspection':{'episodes':[],'unresolved_source_intents':[]}}})
+page.select_preview(0);page.poll()
+assert not page.active() and run_result_path(page.handle)==output
+shutil.rmtree(output)
+output.mkdir()
+publish('new')
+run.send_command=unexpected
+page.cancel_run()
+assert run_result_path(page.handle) is None
+page.open_result()
+assert '다른 실행' in page.state.text()
+page.close()
+""",tmp_path)
+
+
+def test_studio_session_retires_after_terminal_callbacks_and_confirmed_exit(tmp_path):
+    qt("""
+import sys,json
+from pathlib import Path
+from PyQt6.QtWidgets import QApplication
+from robot_learning_workbench import run_archive
+from robot_learning_workbench.ui.session_client import SessionClient
+app=QApplication([]);root=Path(sys.argv[1]);folder=root/'owned';folder.mkdir()
+handle=dict(run_dir=str(folder),run_id=folder.name,request_id='request',output_path=str(root/'output'))
+(folder/'run.json').write_text(json.dumps(dict(handle,status='completed',phase='terminal')))
+(folder/'spawn.json').write_text(json.dumps(dict(exit_monitored=True)))
+client=SessionClient('/no/worker','modules');client.phase='start';client.stage='source'
+seen=[]
+client.terminal.connect(seen.append)
+run_archive.compact_run=lambda h,seq,**kw:seen.append((h['run_id'],seq)) or True
+client.done({'ok':True,'result':handle});client.poll()
+assert seen==['completed'] and client.exit_pending is not None
+(folder/'process_exit.json').write_text('{"exit_code":0}')
+client.poll();client.poll()
+assert seen==['completed',('owned',0)] and handle['archived']
+assert client.exit_pending is None and not client.timer.isActive()
+""",tmp_path)

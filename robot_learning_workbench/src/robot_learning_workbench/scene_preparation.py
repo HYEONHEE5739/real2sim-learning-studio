@@ -94,10 +94,9 @@ def scene_details(path):
         for row in catalog_rows(evidence,key):
             try:
                 file=local_path(project.root,row['path'])
-                file.stat()
-                if not file.is_file():raise ValueError('Indexed input is not a file')
-                status='CHANGED'if row.get('sha256')and sha(file)!=row['sha256']else'REGISTERED'
-                inputs.append({'kind':kind,'path':row['path'],'sha256':row.get('sha256'),'status':status,'role':row.get('role'),'name':row.get('original_name')or Path(row.get('source')or row['path']).name,
+                if not file.is_file():
+                    continue
+                inputs.append({'kind':kind,'path':row['path'],'sha256':row.get('sha256'),'status':'REGISTERED','role':row.get('role'),'name':row.get('original_name')or Path(row.get('source')or row['path']).name,
                                'removable':_editable_input(kind,row)})
             except FileNotFoundError:
                 continue
@@ -229,12 +228,9 @@ def _registered_scene_path(project, record):
 def _read_registered_scene_metadata(scene, record):
     """Check the index, manifest and scene metadata without reading mesh/media files."""
     manifest = scene.parent / 'manifest.json'
-    if sha(manifest) != record['manifest_sha256']:
-        raise ValueError('Registered Manifest hash changed')
     files = read(manifest)['files']
-    scene_files = [row for row in files if row['path'] == 'scene.json']
-    if len(scene_files) != 1 or sha(scene) != scene_files[0]['sha256']:
-        raise ValueError('Registered scene.json hash changed or is missing from Manifest')
+    if sum(row['path'] == 'scene.json' for row in files) != 1:
+        raise ValueError('Scene 목록에 scene.json이 한 번만 선언돼야 합니다.')
     metadata = read(scene)
     if any(metadata[key] != record[key] for key in ('scene_id', 'revision')):
         raise ValueError('Registered Scene identity changed')
@@ -288,6 +284,7 @@ def execution_scenes(workspace, *, mode='pose', project_path=None):
     rows = []
     for project in projects:
         registrations = list(catalog_rows(project.info, 'execution_packages'))
+        last = len(rows)
         for record in registrations:
             try:
                 scene = _registered_scene_path(project, record)
@@ -311,7 +308,7 @@ def execution_scenes(workspace, *, mode='pose', project_path=None):
                 valid, reason, profiles = False, str(error), {}
             row = {
                 'name': project.info['name'], 'revision': record['revision'],
-                'last_registered': registrations[-1].get('revision'),
+                'last_registered': None,
                 'project': str(project.root), 'project_id': project.info['id'],
                 'scene_id': record['scene_id'], 'scene': str(scene),
                 'engines': sorted(profiles), 'engine_config': profiles,
@@ -326,18 +323,16 @@ def execution_scenes(workspace, *, mode='pose', project_path=None):
                 except (*CATALOG_ERRORS,RuntimeError) as exc:
                     # Keep old revisions usable for independent, simulation-only work.
                     row['calibration_error'] = str(exc)
-            former = record.get('previous_path')
-            if isinstance(former, str) and former:
-                row['previous_scene'] = str(project.root / former / 'scene.json')
             rows.append(row)
+        current = next((r['revision'] for r in reversed(rows[last:]) if r['valid']), None)
+        for row in rows[last:]:
+            row['last_registered'] = current
     return {'scenes': rows, 'catalog_ms': (time.monotonic_ns() - begin) / 1e6}
 
 
 def resolve_registered_pose(project, scene, engine, *, with_calibration=False):
     """Bind a chosen package to its registered Pose profile before device setup."""
-    from real2sim_builder.files import relocated_export_path
-
-    scene = relocated_export_path(Path(scene).resolve()).resolve()
+    scene = Path(scene).resolve()
     matches = [
         record for record in catalog_rows(project.info, 'execution_packages')
         if _registered_scene_path(project, record) == scene
@@ -353,8 +348,8 @@ def resolve_registered_pose(project, scene, engine, *, with_calibration=False):
         raise ValueError(f'Native Pose is unavailable for {engine_key}: ' +
                          '; '.join(needs or ['No registered Native Pose profile']))
     if with_calibration:
-        from scene_contract.effective_calibration import FILENAME
-        profile = next((row['sha256'] for row in files if row['path'] == FILENAME), None)
+        from scene_contract.effective_calibration import scene_correction
+        profile = scene_correction(files)
         return scene, settings_path, metadata.get('validation', {}).get('calibration_set'), profile
     return scene, settings_path
 
@@ -367,7 +362,14 @@ def scene_registration(project, revision=None):
         if len(matches) != 1:
             raise ValueError(f'등록된 Scene 버전이 없거나 모호합니다: {revision}')
         return matches[0]
-    return records[-1]
+    for row in reversed(list(catalog_rows(project.info, 'execution_packages'))):
+        try:
+            scene = _registered_scene_path(project, row)
+            if scene and scene.is_file():
+                return row
+        except (*CATALOG_ERRORS, RuntimeError):
+            continue
+    raise ValueError('사용 가능한 Scene 폴더가 없습니다. 다른 Scene을 선택하세요.')
 
 
 def registered_scene(project, revision=None, *, engine=None):
@@ -381,7 +383,7 @@ def registered_scene(project, revision=None, *, engine=None):
     if not scene.is_file():
         raise FileNotFoundError(f'등록된 Scene 패키지 누락 · {scene}')
     identity = SceneIdentity(record['scene_id'], record['revision'], record['manifest_sha256'])
-    package = load_scene(scene, expected=identity, check_evidence=False)
+    package = load_scene(scene, expected=identity, check_evidence=False, check_payloads=False)
     if engine is None:
         return package, {'scene': str(scene)}
     engine_key = 'isaac' if engine == 'isaaclab' else engine

@@ -310,27 +310,28 @@ if '# empty input' in text:
 def test_calibration_reply_is_ignored_after_worker_has_ended(tmp_path):
     qt("""
 from PyQt6.QtWidgets import QInputDialog
-from robot_learning_workbench.ui.device_setup import DeviceSetup
-dialog = DeviceSetup(root, backend, 'modules')
-client = dialog.calibration_client
+from robot_learning_workbench.ui.precision_page import PrecisionPage
+dialog = PrecisionPage(backend, 'modules', root)
+client = dialog.client
 client.running = True
 client.handle = {'run_id': 'calibration'}
 def prompt(*args):
     client.running = False
-    return 'ready', True
+    return 'APPLY', True
 QInputDialog.getText = prompt
 sent = []
 def send(*args):
     sent.append(args)
     raise ValueError('worker already gone')
 client.send = send
-dialog.calibration_progress({'calibration_prompt': {'id': 'p', 'role': 'follower', 'text': 'Fixture'}})
+dialog.update_progress({'calibration_prompt': {'id': 'p', 'role': dialog.role.currentData(),
+                         'step': 'apply', 'text': 'Fixture'}})
 QTest.qWait(25)
 assert not sent and not client.running
 client.timer.stop()
 """, tmp_path)
 
-def test_scene_memo_is_retried_when_calibration_releases_writer(tmp_path):
+def test_scene_memo_is_retried_when_capture_releases_writer(tmp_path):
     qt("""
 from robot_learning_workbench.ui.jobs import BackendJob
 from robot_learning_workbench.ui.session_page import CapturePage
@@ -339,14 +340,14 @@ with patch.object(BackendJob, 'start'):
 page.project = {'project': str(root)}
 page.materials.project_path = root
 page.notes.setPlainText('pending memo')
-client = page.settings.calibration_client
+client = page.client
 client.running = True
 assert not page.flush_materials()
-QTest.qWait(700)  # The memo timer expires while the calibration owns the session.
+QTest.qWait(700)  # The memo timer expires while capture owns the session.
 client.running = False
 jobs = []
 page.job.start = lambda op, **kw: jobs.append((op, kw))
-page.calibration_ended('completed')
+page.ended('completed')
 assert len(jobs) == 1 and jobs[0][1]['notes'] == 'pending memo'
 page.stop_timers()
 """, tmp_path)
@@ -865,3 +866,68 @@ def test_review_worker_close_defers_directory_cleanup(app, tmp_path):
     loop.exec()
     assert client.process.state()==QProcess.ProcessState.NotRunning
     assert not directory.exists() and not client.stop_timer.isActive()
+
+
+def test_new_script_conflict_and_open_edit(tmp_path):
+    qt("""
+from robot_learning_workbench.ui.recipe_editor import RecipeEditor
+editor = RecipeEditor()
+editor.text.setPlainText('stage: source')
+target = root/'source.yaml'
+for kind in ('folder', 'file', 'link'):
+    if kind == 'folder':
+        target.mkdir()
+    elif kind == 'file':
+        target.write_text('keep')
+    else:
+        target.symlink_to(root/'missing')
+    try:
+        editor.save(target)
+    except ValueError as error:
+        assert '이미' in str(error)
+    else:
+        raise AssertionError('Saved over ' + kind)
+    if kind == 'file':
+        assert target.read_text() == 'keep'
+    if kind == 'folder':
+        target.rmdir()
+    else:
+        target.unlink()
+assert not (root/'missing').exists()
+editor.save(target)
+editor.text.setPlainText('stage: datagen')
+editor.save()
+assert target.read_text() == 'stage: datagen'
+""", tmp_path)
+
+
+def test_only_generated_unchanged_session_recipes_with_backups_are_removed(tmp_path):
+    qt("""
+from robot_learning_workbench.run_archive import _release_recipe
+from robot_learning_workbench.ui.session_client import SessionClient
+client = SessionClient(backend, 'modules')
+for case in ('ok', 'edited', 'replaced', 'different', 'user'):
+    folder = root/case
+    client.generated_recipe = None
+    if case == 'user':
+        folder.mkdir()
+        path = folder/'my.yaml'
+        path.write_text('stage: source')
+    else:
+        path = client.session_recipe(folder, 'session', {'stage': 'capture_session'})
+    raw = path.read_bytes()
+    client.terminal.emit('completed')
+    assert path.exists()  # A terminal task alone is not proof of a normal process exit.
+    if case == 'edited':
+        path.write_text('keep')
+    if case == 'replaced':
+        path.rename(folder/'moved')
+        path.write_bytes(raw)
+    _release_recipe(client.generated_recipe, path.with_suffix(''), b'other' if case=='different' else raw)
+    assert path.exists() == (case != 'ok'), case
+recipe = {'stage': 'capture_session', 'inputs': {'project': str(root)}}
+first = client.session_recipe(root, 'session', recipe)
+first.unlink()
+(root/'input'/'captures'/first.stem).mkdir(parents=True)
+assert client.session_recipe(root, 'session', recipe) != first
+""", tmp_path)

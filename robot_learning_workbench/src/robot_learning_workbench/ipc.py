@@ -200,10 +200,6 @@ def _command_store(root, *, create=False):
                 db.execute('BEGIN IMMEDIATE' if create else 'BEGIN')
                 if expected is None:
                     if db.execute("SELECT 1 FROM sqlite_master WHERE type='table'").fetchone():
-                        # Old terminal journals can still be inspected, never adopted by a live worker.
-                        if not create and record.get('phase') == 'terminal':
-                            yield db
-                            return
                         _fail('RUN_STATE_UNKNOWN', 'control.sqlite3', '실행에 연결되지 않은 명령 저장소')
                     if not create:  # Interrupted first transaction, no command committed.
                         yield None
@@ -230,6 +226,20 @@ def _command_store(root, *, create=False):
                     _fail('RUN_STATE_UNKNOWN', 'control.sqlite3', '명령 게시 중 저장소가 교체되었습니다')
     except sqlite3.Error as exc:
         raise RunError('RUN_STATE_UNKNOWN', 'control.sqlite3', f'명령 저장소 확인 실패 · {exc}') from exc
+
+
+def commands_finished(root):
+    """Check terminal receipts under the caller's journal lock, without creating a queue."""
+    with _command_store(root) as db:
+        if db is None:
+            return not (root/'control.sqlite3').exists()
+        for key, raw in db.execute('SELECT command_id, receipt FROM commands'):
+            if raw is None:
+                return False
+            receipt = CommandReceipt(**_decode(raw))
+            if receipt.command_id != key or receipt.status not in ('completed', 'rejected'):
+                return False
+        return True
 
 
 def command_rows(root, after=0):
@@ -278,9 +288,8 @@ def _ack(run_dir,state,command_id,status,*,applied_tick=None,reason=None):
 _COMMANDS={'gripper_approve':{'proposal_sha256','target_raw','supervised','clear','stop_ready'},'cancel':{'reason'},'pause':set(),'resume':set(),'step':{'count','tick','target_rad'},'mark':{'event','frame'},'skip':{'reason'},'save':set(),'discard':{'reason'}}
 _SESSION_COMMANDS={'session_snapshot':{'requested_ns','policy'},'session_disconnect':set(),'session_finish':set(),'teleop_stop':set(),
                    'teleop_start':{'request_id','requested_ns'},'session_import':{'snapshot_id'},'sim_joint_correction':{'enabled'}}
-_SESSION_COMMANDS.update(p2_start={'wrist'}, p2_cancel=set())
+_SESSION_COMMANDS.update(p2_start=set(), p2_stop=set(), p2_cancel=set())
 _COMMANDS.update(_SESSION_COMMANDS)
-_COMMANDS['session_record_start'] = set()
 _COMMANDS['policy_approve'] = {'workspace_clear', 'emergency_stop_ready'}
 _COMMANDS['calibration_response']={'prompt_id','response'}
 
@@ -301,8 +310,6 @@ def _command(command):
         if type(payload['requested_ns']) is not int or payload['requested_ns'] <= 0:
             _fail('PROTOCOL_INVALID',kind,'Current Teleop click timestamp required')
     if kind=='session_import':_identifier(payload['snapshot_id'])
-    if kind=='p2_start' and type(payload['wrist']) is not bool:
-        _fail('PROTOCOL_INVALID',kind,'boolean wrist flag required')
     if kind=='sim_joint_correction' and type(payload['enabled']) is not bool:
         _fail('PROTOCOL_INVALID',kind,'boolean enabled flag required')
     if kind=='gripper_approve' and (set(payload)!=_COMMANDS[kind] or not isinstance(payload.get('proposal_sha256'),str) or len(payload['proposal_sha256'])!=64 or type(payload.get('target_raw'))is not int or any(type(payload.get(k))is not bool for k in ('supervised','clear','stop_ready'))):_fail('PROTOCOL_INVALID','gripper_approve','Exact SHA/target and explicit safety confirmations required')
@@ -375,11 +382,7 @@ def _poll_commands(root,state,stage,*,plan=None):
     if stage not in ('capture_session','paired_session'):
         allowed.discard('teleop_start')
     if stage != 'paired_session':
-        allowed.difference_update(('sim_joint_correction','p2_start','p2_cancel'))
-    elif 'configuration' in getattr(plan, 'resolved_inputs', {}):
-        # The calibration recorder observes the Follower. It cannot arm Teleop,
-        # import captures or toggle a correction on its reference render.
-        allowed = {'cancel', 'session_record_start', 'session_finish', 'session_disconnect', 'teleop_stop'}
+        allowed.difference_update(('sim_joint_correction','p2_start','p2_stop','p2_cancel'))
     if stage=='sdk_calibration':allowed.add('calibration_response')
     if plan is not None and plan.stage==stage and stage in('teleoperation','real_evaluation'):
         opts=plan.effective_settings['execution']

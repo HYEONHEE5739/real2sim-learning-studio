@@ -35,6 +35,29 @@ def add(owner):
     segment=owner.segment('source-'+str(number));claim=owner.claim_attempt(segment);ep=native_api()[0]();ep.data={'actions':torch.zeros((2,7))};ep.success=True
     segment.write_episode(ep,episode_id='source-'+str(number));segment.record_attempt(claim,status='success',episode_id='source-'+str(number));segment.commit()
 
+@pytest.mark.parametrize('damage', ['truncate', 'intents', 'attempts'])
+def test_listing_isolates_partial_sqlite_and_append_keeps_disk_untouched(tmp_path, damage):
+    import sqlite3
+    from contextlib import closing
+    from robot_learning_workbench.data.curation import discover_datasets
+
+    cfg = dataset_append_execution()
+    for name in ('good', 'partial'):
+        with NativeRun(tmp_path/'source'/name, cfg) as run:
+            add(run)
+    ledger = run.root/'collection.sqlite3'
+    if damage == 'truncate':
+        ledger.write_bytes(ledger.read_bytes()[:100])
+    else:
+        with closing(sqlite3.connect(ledger)) as db, db:
+            db.execute('DELETE FROM ' + damage)
+    before = {p: p.read_bytes() for p in run.root.rglob('*') if p.is_file()}
+    assert {row['name']:row['readable'] for row in discover_datasets(tmp_path)} == {'good': True, 'partial': False}
+    with pytest.raises(n.DataError):
+        NativeRun(run.root, cfg, append=True)
+    assert {p: p.read_bytes() for p in run.root.rglob('*') if p.is_file()} == before
+
+
 def test_same_path_append_keeps_old_official_bytes_and_unique_ids(tmp_path):
     path=tmp_path/'data';cfg=dataset_append_execution()
     with NativeRun(path,cfg) as run:add(run);add(run)
@@ -53,7 +76,8 @@ def test_collection_ledger_is_bounded_and_copied_independently_on_resume(tmp_pat
         add(writer)
         abandoned = writer.segment('unfinished')
         writer.claim_attempt(abandoned)
-    assert set(source.iterdir()) == initial_files
+    assert set(source.iterdir()) == initial_files | {source/'.staging'}
+    assert (source/'.staging/unfinished').is_dir()
     assert source / 'collection.sqlite3' in initial_files
     assert not ({'.claims', 'attempts'} & {p.name for p in initial_files})
     n.recover(source, acknowledge_interrupted=True)
@@ -243,6 +267,17 @@ def episode(frames=3):
 def execution(stage='datagen'):
     return {'stage':stage,'seed':1047,'scene_identity':{'scene_id':'scene','revision':'v8','manifest_sha256':'a'*64},'calibration':'cal1','task_code':'b'*64,'ik':{'solver':'pinocchio_dls','policy':'best_effort','code_sha256':'c'*64,'model_sha256':'d'*64,'frame':'robot_base/tool0','joint_order':['a','b','c','d','e'],'parameters':{'damping':.001},'safety':{'max_arm_command_jump_rad':.5},'seed_reference':'measured_model_q'},'max_attempts':10,'target_successes':3,'engine':'mujoco','recording':{'phase':'pre_step','joint_order':['a','b','c','d','e','gripper'],'units':'model_rad'},'model_sha256':'d'*64,'active_objects':['cube_red'],'partition':'unpartitioned','rng_policy':'attempt_seed_v1','annotated_input':{'sha256':'e'*64},'source_pool_order':['demo_0']}
 
+def test_native_segment_never_replaces_existing_empty_directory(tmp_path):
+    with n.NativeRun(tmp_path/'data', execution()) as owner:
+        segment = owner.segment('one')
+        segment.write_episode(episode(), episode_id='original')
+        target = owner.root/segment.claim['target']
+        target.mkdir()
+        with pytest.raises(FileExistsError):
+            segment.commit()
+        assert list(target.iterdir()) == [] and (segment.folder/'data.hdf5').is_file()
+
+
 def test_official_segment_multi_episode_pending_then_atomic_publish(tmp_path):
     run=n.NativeRun(tmp_path/'data',execution())
     segment=run.segment('batch-1',request={'input':'one'})
@@ -323,21 +358,11 @@ def test_episode_media_location_preserves_catalog_and_publication_identity(tmp_p
             stored = published.path / f'demo_{i}/side.mp4'
             assert Path(ep.media['side']['path']) == stored
             assert stored.samefile(path)
-            manifest['episodes'][ep.key]['media']['side']['path'] = f'media/{ep.key}/side.mp4'
+            assert manifest['episodes'][ep.key]['media']['side']['path'] == f'{ep.key}/side.mp4'
         assert not (published.path / 'media').exists()
-        # Closure and the publication inventory can change without changing content.
         run_fields = {k:v for k,v in owner.record.items() if k not in ('closed', 'published_segments')}
-        assert catalog.identity.metadata_sha256 == n.digest(
-            {'run': run_fields, 'segments': [manifest], 'metadata': owner.metadata})
-        # A historical segment physically used media/<episode>/<view>.mp4.
-        (published.path/'media').mkdir()
-        for ep in catalog.episodes:
-            (published.path/ep.key).rename(published.path/'media'/ep.key)
-        n.atomic_json(header,manifest)
-        restored = load_catalog(owner.root)
-        assert restored.identity == catalog.identity
-        assert all(Path(ep.media['side']['path']).samefile(path) for ep in restored.episodes)
-        manifest['episodes']['demo_0']['media']['side']['path'] = 'media/demo_1/side.mp4'
+        assert catalog.identity.metadata_sha256 == n.digest({'run': run_fields, 'segments': [manifest]})
+        manifest['episodes']['demo_0']['media']['side']['path'] = 'media/demo_0/side.mp4'
         n.atomic_json(header,manifest)
         with pytest.raises(DataError, match='media.path'):
             load_catalog(owner.root)
@@ -511,7 +536,7 @@ def test_evaluation_continuation_retains_sealed_prefix_after_crash(tmp_path, con
         history(run.root, require_final=True)
 
 
-def test_evaluation_ledger_seal_and_legacy_reader_are_read_only(tmp_path):
+def test_missing_ledger_metadata_fails_read_only(tmp_path):
     root = tmp_path/'eval'
     with NativeRun(root, execution('simulation_evaluation')) as run:
         add(run)
@@ -525,7 +550,8 @@ def test_evaluation_ledger_seal_and_legacy_reader_are_read_only(tmp_path):
     record.pop('attempt_ledger_version')
     n.atomic_json(meta, record)
     before = meta.read_bytes()
-    assert history(root, require_final=True)[0]['status'] == 'success'
+    with pytest.raises(DataError, match='원장'):
+        history(root, require_final=True)
     assert load_catalog(root).identity == identity
     assert meta.read_bytes() == before
 
@@ -590,27 +616,6 @@ def test_dataset_order_is_numeric_record_order_and_mimic_pool_order_is_explicit(
     assert [e.episode_id for e in catalog.episodes]==[f'ep{i}' for i in range(12)]
     assert [e.episode_id for e in n.mimic_episodes(catalog)]==['ep0','ep1','ep10','ep11','ep2','ep3','ep4','ep5','ep6','ep7','ep8','ep9']
 
-@pytest.mark.parametrize('name',['source_mujoco','source_isaac','annotation_mujoco','annotation_isaac','datagen_mujoco','evaluation_mujoco','evaluation_isaac','historical_source','historical_annotation','historical_datagen','manual_annotation'])
-def test_original_hdf5_import_keeps_arrays_and_non_tensor_diagnostics(tmp_path,name):
-    import h5py,base64
-    samples=json.loads((Path(__file__).resolve().parents[2]/'docs/evidence/b02/samples.json').read_text());path=Path(samples[name]['path'])
-    catalog=n.import_hdf5(path,tmp_path/'native',stage='datagen' if 'datagen' in name else 'annotation' if 'annotation' in name else 'source',groups=['demo_0'])
-    ep=catalog.episodes[0]
-    with h5py.File(path,'r') as f:
-        def check(key,node):
-            if not isinstance(node,h5py.Dataset):return
-            original=node[()]
-            if original.dtype.kind in 'biufc':
-                actual=n.read_array(ep,key,frames=False);assert actual.dtype==original.dtype and actual.shape==original.shape and actual.tobytes()==original.tobytes()
-            else:
-                saved=ep.metadata['non_tensor_arrays'][key]
-                assert saved['dtype']==original.dtype.str and saved['shape']==list(original.shape) and base64.b64decode(saved['base64'])==original.tobytes()
-        f['data/demo_0'].visititems(check)
-    for camera,info in ep.media.items():
-        original=path.parent/json.loads(__import__('h5py').File(path,'r')['data/demo_0'].attrs['external_videos'])[camera]['file']
-        assert n.file_sha256(info['path'])==n.file_sha256(original)
-    with pytest.raises(n.DataError):n.resume_to(catalog.root,tmp_path/'invalid-resume',catalog.execution)
-
 def test_normal_commit_never_hashes_arrays_or_decodes_video(tmp_path,monkeypatch):
     with n.NativeRun(tmp_path/'run',execution()) as run:
         seg=run.segment('fast')
@@ -625,18 +630,6 @@ def test_known_series_length_mismatch_blocks_publish(tmp_path):
         with pytest.raises(n.DataError):seg.write_episode(ep)
         with pytest.raises(n.DataError):seg.commit()
     assert not n.load_catalog(run.root).episodes
-
-CANONICAL=json.loads((Path(__file__).resolve().parents[2]/'docs/evidence/b02/legacy-rng.json').read_text())['legacy_folders']
-
-@pytest.mark.parametrize('row',CANONICAL,ids=[str(i) for i in range(len(CANONICAL))])
-def test_original_canonical_arrays_are_explicitly_imported_not_legacy_reader_fallback(tmp_path,row):
-    source=Path(row['path']);catalog=n.import_canonical(source,tmp_path/'native',stage='source',episode_ids=[row['first_episode']]);ep=catalog.episodes[0]
-    entry=next(v for v in json.loads((source/'manifest.json').read_text())['episodes'] if v['id']==row['first_episode'])
-    for filename in row['fields']:
-        original=np.load(source/entry['path']/filename,allow_pickle=False)
-        value=n.read_array(ep,ep.metadata['array_paths'][filename],frames=False)
-        assert original.dtype==value.dtype and original.shape==value.shape and original.tobytes()==value.tobytes()
-    assert ep.metadata['replay_resume_available'] is False
 
 def test_duplicate_episode_identity_and_inconsistent_attempt_history_cannot_poison_run(tmp_path):
     run=n.NativeRun(tmp_path/'run',execution());a=run.segment('one');a.write_episode(episode(),episode_id='same');a.commit()
@@ -682,13 +675,14 @@ def test_incomplete_runtime_identity_never_claims_exact_resume(tmp_path,missing)
     with pytest.raises(n.DataError):n.resume_to(run.root,tmp_path/'next',cfg)
     assert not (tmp_path/'next').exists()
 
-def test_original_provenance_is_compressed_once_not_duplicated_in_every_native_segment(tmp_path):
-    metadata={'source_data_attrs':{'env_args':json.dumps({'env_name':'SO101','legacy_long_evidence':'abc'*100000})}}
-    with n.NativeRun(tmp_path/'run',execution(),metadata=metadata) as run:
+def test_provenance_kept_once_in_run_not_duplicated_in_every_native_segment(tmp_path):
+    metadata={'measurement_evidence':'abc'*100000}
+    with n.NativeRun(tmp_path/'run',dict(execution(), env_name='SO101'),metadata=metadata) as run:
         for i in range(2):
             s=run.segment(str(i));s.write_episode(episode(),episode_id=str(i));s.commit()
     assert n.load_catalog(run.root).metadata==metadata
-    assert (run.root/'run.json').stat().st_size<5000
+    assert (run.root/'run.json').read_text().count(metadata['measurement_evidence']) == 1
+    assert {p.name for p in run.root.iterdir()} == {'run.json','collection.sqlite3','segments','.writer.lock'}
     assert sum(e.file.stat().st_size for e in n.load_catalog(run.root).episodes)<100000
     h=n.open_native(n.load_catalog(run.root).episodes[0]);assert h.get_env_name()=='SO101';h.close()
 
@@ -754,16 +748,16 @@ def test_empty_evaluation_and_non_eval_resume_do_not_add_feedback(tmp_path):
         add(run)
     catalog = load_catalog(run.root)
     assert n.read_json(run.root/'run.json')['parent'] == vars(load_catalog(tmp_path/'empty').identity)
-    assert n.evaluation_sources(catalog) == ([vars(catalog.identity)], False)
+    assert n.evaluation_sources(catalog) == [vars(catalog.identity)]
     for stage in ('source', 'datagen'):
         with NativeRun(tmp_path/stage, dataset_append_execution() if stage == 'source' else execution(stage)) as original:
             add(original)
         with n.resume_to(original.root, tmp_path/(stage+'-next'), original.execution) as child:
             assert 'evaluation_ancestry' not in child.record
-        assert n.evaluation_sources(load_catalog(child.root)) == ([], False)
+        assert n.evaluation_sources(load_catalog(child.root)) == []
 
 
-def test_parent_only_sim_history_remains_read_only_and_marks_unknown_depth(tmp_path):
+def test_missing_evaluation_ancestry_does_not_authorize_resume_or_comparison(tmp_path):
     from robot_learning_workbench.learning.experiment import read_experiment_run, compare_experiments
 
     cfg = dict(execution('simulation_evaluation'), policy_identity='same', evaluation_contract='same',
@@ -773,27 +767,17 @@ def test_parent_only_sim_history_remains_read_only_and_marks_unknown_depth(tmp_p
     with n.resume_to(owner.root, tmp_path/'b', cfg) as child:
         pass
     file = child.root/'run.json'
-    old = n.read_json(file)
-    old.pop('evaluation_ancestry', None)
-    n.atomic_json(file, old)
-    before = n.file_sha256(file)
-    legacy = read_experiment_run(child.root)
-    parent = vars(load_catalog(owner.root).identity)
-    assert legacy['conditions']['evaluation_ancestors'] == [parent]
-    assert any('직전' in warning for warning in legacy['warnings'])
-    with n.resume_to(child.root, tmp_path/'c', cfg) as grandchild:
-        pass
-    nested = read_experiment_run(grandchild.root)
-    assert nested['conditions']['evaluation_ancestors'] == [vars(load_catalog(child.root).identity), parent]
-    assert nested['warnings']
-    with NativeRun(tmp_path/'independent', cfg) as other:
-        add(other)
-    control = read_experiment_run(other.root)
-    control['conditions']['mix'] = {'feedback_evaluations': [parent]}
-    for row in (legacy, nested):
-        result, = compare_experiments([row, control], baseline=row['path'])['comparisons']
-        assert 'feedback_retest' in result['incomparable_conditions']
-    assert n.file_sha256(file) == before
+    record = n.read_json(file)
+    del record['evaluation_ancestry']
+    n.atomic_json(file, record)
+    before = file.read_bytes()
+    baseline, broken = map(read_experiment_run, (owner.root, child.root))
+    result, = compare_experiments([baseline, broken], baseline=baseline['path'])['comparisons']
+    assert 'evaluation_lineage_invalid' in result['incomparable_conditions']
+    assert result['success_rate_delta_pp'] is None
+    with pytest.raises(DataError, match='evaluation_ancestry'):
+        n.resume_to(child.root, tmp_path/'c', cfg)
+    assert file.read_bytes() == before and not (tmp_path/'c').exists()
 
 
 @pytest.mark.parametrize('fault', ['self', 'sha', 'conflict', 'invalid_id', 'missing_parent', 'erased', 'excess'])
@@ -947,3 +931,16 @@ def recorded_continuation(tmp_path, engine):
                            effective_settings={'execution':{'num_episodes':2,'num_envs':2}},
                            resolved_inputs={'resume_dataset':{'path':str(previous)},'source_dataset':{'path':str(source)}})
     return plan, cfg
+
+
+def test_native_dataset_requires_current_schema_and_sqlite(tmp_path):
+    root = tmp_path / 'native'
+    with NativeRun(root, execution('source')):
+        pass
+    (root/'collection.sqlite3').unlink()
+    with pytest.raises(DataError, match='collection.sqlite3'):
+        history(root)
+    record = n.read_json(root/'run.json')
+    n.atomic_json(root/'run.json', dict(record, schema_version=1))
+    with pytest.raises(DataError, match='Native'):
+        load_catalog(root)

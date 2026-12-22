@@ -61,13 +61,20 @@ def image_supported(model, models):
     return 'image'in model_metadata(model).get('input_modalities',[])
 
 
-def model_metadata(model):
-    """Only capability fields; polling timestamps/account identity are not inputs."""
+def cached_models():
+    """Read available capability metadata locally, without starting the CLI."""
     path=Path(environment()['CODEX_HOME'])/'models_cache.json'
     try:rows=json.loads(path.read_text())['models']
-    except (OSError,ValueError,KeyError):return {}
-    row=next((r for r in rows if r.get('slug')==model),{})
-    return {k:row[k]for k in ('slug','input_modalities','supported_reasoning_levels')if k in row}
+    except (OSError,ValueError,KeyError,TypeError):return []
+    if not isinstance(rows, list):
+        return []
+    return [{k:row[k] for k in ('slug','input_modalities','supported_reasoning_levels') if k in row}
+            for row in rows if isinstance(row,dict) and isinstance(row.get('slug'),str)
+            and isinstance(row.get('input_modalities',[]),list)]
+
+
+def model_metadata(model):
+    return next((row for row in cached_models() if row['slug']==model),{})
 
 def thread_uuid(value):
     """Accept only canonical IDs emitted by the local Codex CLI."""

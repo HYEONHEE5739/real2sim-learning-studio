@@ -23,7 +23,6 @@ from robot_learning_workbench.robot.calibration import (
     JOINTS,
     PrecisionMapper,
     fit_joint,
-    native_from_raw,
     review_joint,
 )
 from robot_learning_workbench.robot.capture import save_session, snapshot_state
@@ -142,15 +141,15 @@ def _write_capture(tmp_path, model, mapper, *, bound):
 
 def _write_snapshot(tmp_path, model, mapper, *, paired, bound, store=None, sequence=1, position=2000, rectified=False):
     if store is None:
-        writer_project = Project.create(tmp_path / 'writer', 'snapshot producer')
+        writer_project = Project.create(tmp_path / 'writer', f'snapshot producer {sequence}')
         store = SnapshotStore(writer_project, session_id='session', model=model,
                               mapping=mapper.metadata())
     stamp = (sequence + 1) * 1_000_000_000
     raw = dict.fromkeys(JOINTS, position)
     specs = {name: entry['motor'] for name, entry in mapper.profile['joints'].items()}
-    native = {name: native_from_raw(raw[name], specs[name]) for name in JOINTS}
+    q = list(mapper.raw_to_observation(raw).values())
     interval = {'start': {'monotonic_ns': stamp - 1}, 'end': {'monotonic_ns': stamp}}
-    history = [{'timestamp_ns': stamp - (6 - i) * 100_000_000, 'native': native,
+    history = [{'timestamp_ns': stamp - (6 - i) * 100_000_000, 'q_measured': q,
                 'raw': raw, 'feedback_interval': interval} for i in range(7)]
     packets = {name: {'read_start': {'monotonic_ns': stamp - 2_000_000},
                      'read_end': {'monotonic_ns': stamp - 1_000_000}, 'sequence': sequence}

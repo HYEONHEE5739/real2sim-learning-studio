@@ -24,7 +24,7 @@ def await_session_cameras(session, commands=None):
 
 
 def start_control(session, command):
-    if session.state not in ('OBSERVING', 'ALIGNING') or session.closing:
+    if session.state != 'OBSERVING' or session.closing:
         raise ValueError('Wait for observation before starting Teleop')
     control = session.teleoperation
     request = command['payload']
@@ -37,7 +37,7 @@ def start_control(session, command):
             pending = session.recorder.end_segment()
             if pending:
                 session.control.incomplete_records.append(pending)
-    elif getattr(session, 'record_enabled', False) and not hasattr(session, 'recorder'):
+    if getattr(session, 'record_enabled', False) and not hasattr(session, 'recorder'):
         from .telemetry import Recorder
         session.recorder = Recorder(session.plan, session.devices['follower'])
     session.control.start(command['command_id'], request=request)
@@ -50,7 +50,7 @@ def start_control(session, command):
 
 def control_progress(session, progress):
     control = session.teleoperation
-    active = bool(control and control.active)
+    active = bool(control and control.active and not control.cancelled())
     if session.state == 'ALIGNING' and active:
         session.state = 'TELEOP_ACTIVE'
     offer = getattr(control, 'offer', None)
@@ -69,7 +69,7 @@ def control_progress(session, progress):
         progress['teleop_notice'] = ' · '.join(filter(None, (pose, attempt.get('limit_notice'))))
     if session.state == 'ALIGNING':
         progress.update(capture_request_allowed=False, capture_ready=False,
-                        capture_reason='이동 및 대기 중에는 캡처와 제어 기록을 중지합니다.')
+                        capture_reason='저속 이동 중에는 캡처와 제어 기록을 중지합니다.')
     return dict(progress, session_state=session.state, teleop_offer=offer, teleop_active=active)
 
 
@@ -181,7 +181,7 @@ def session_output(plan, events):
     """Pin the created directory, including when an external unlink reuses its name."""
     check = getattr(events, 'check_ownership', lambda: None)
     check()
-    plan.output_path.mkdir()
+    plan.output_path.mkdir(parents=True)
     fd = os.open(plan.output_path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
         def destination():

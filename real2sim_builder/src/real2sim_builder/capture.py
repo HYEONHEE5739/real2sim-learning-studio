@@ -590,7 +590,6 @@ def _import_session_transaction(project, root, max_skew_ns=100000000, loaded=Non
     if any(s['id']==m['session_id']for s in evidence.get('capture_sessions',[]))or(destination.exists()and not in_place):
         raise ValueError('Capture session already imported')
     paths = [project.root / p for p in ('working/current_scene.yaml', 'input/evidence.yaml', 'working/state.json')]
-    paths.append(project.root / 'history.jsonl')
     paths.append(project.root / 'working/capture_import.json')
     previous = {p: p.read_bytes() if p.exists() else None for p in paths}
     try:

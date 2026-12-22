@@ -268,12 +268,7 @@ def training_datasets(record):
 
 
 def dataset_history_known(record):
-    if 'dataset_history_complete' in record:
-        return record['dataset_history_complete'] is True
-    config = record.get('config') or {}
-    return bool(record.get('dataset_path') and record.get('dataset_identity')
-                and not (config.get('resume') or (config.get('policy') or {}).get('pretrained_path')
-                         or (record.get('training_lineage') or {}).get('input_checkpoint_sha256')))
+    return record.get('dataset_history_complete') is True
 
 
 def seal_checkpoint(path: Path|str,*,dataset,config: dict,recipe_sha256: str,expected_dataset: dict|None=None,resolved_config: dict|None=None,lineage=None,parent_record=None) -> dict:
@@ -300,17 +295,13 @@ def seal_checkpoint(path: Path|str,*,dataset,config: dict,recipe_sha256: str,exp
     # Do not validate the saved optimizer again: the preset would overwrite
     # tampered values and hide a real training-semantics mismatch.
     expected_features=_training_config(resolved,validate=False,features=True)
-    legacy=_training_config(config,validate=False)
-    accepted=(resolved,)
-    if resolved_config is None:
-        accepted+=(expected_features,)
-        # Historical partial configs may omit display/default feature fields,
-        # but an unresolved/null optimizer cannot stand in for the preset.
-        if all(legacy[key]==resolved[key]for key in ('optimizer','scheduler')):accepted+=(legacy,)
+    requested = _training_config(config, validate=False)
+    accepted = (resolved,) if resolved_config is not None else (resolved, expected_features)
     if actual not in accepted:raise DataError('CHECKPOINT_INCOMPLETE','config','Official saved configuration differs from resolved training request')
     for key in ('optimizer','scheduler'):
-        if config.get(key)is not None and legacy[key]!=actual[key]:raise DataError('CHECKPOINT_INCOMPLETE',key,'Explicit optimizer/scheduler differs from saved configuration')
-    files={p.relative_to(root).as_posix():file_sha256(p) for p in root.rglob('*') if p.is_file() and not p.is_symlink() and p.name!='workbench-checkpoint.json'}
+        if config.get(key)is not None and requested[key]!=actual[key]:raise DataError('CHECKPOINT_INCOMPLETE',key,'Explicit optimizer/scheduler differs from saved configuration')
+    files={p.relative_to(root).as_posix():file_sha256(p) for p in root.rglob('*') if p.is_file() and not p.is_symlink()
+           and p.name!='workbench-checkpoint.json' and p!=root/'execution.log'}
     catalog=load_catalog(dataset,expected=DatasetIdentity(**expected_dataset) if expected_dataset else None)
     if Path(resolved['dataset']['root']).resolve()!=catalog.root:raise DataError('CHECKPOINT_INCOMPLETE','dataset','Resolved training Dataset and checkpoint identity differ')
     record={'schema_version':1,'complete':True,'step':step,'files':files,'dataset_identity':vars(catalog.identity),'dataset_path':str(catalog.root),'control_contract':control_contract(catalog),'config':config,'resolved_config':resolved,'recipe_sha256':recipe_sha256}
@@ -392,15 +383,14 @@ def device_report(requested, model, batch):
 
 
 def load_policy(path: Path|str,*,expected: str|None=None,device: str|None=None):
-    from ..recipe import policy_model_path
+    from ..recipe import _artifact, policy_model_path
     _pinned();folder=policy_model_path(path);root=folder.parent if folder.name=='pretrained_model' and (folder.parent/'workbench-checkpoint.json').is_file() else folder
     if (root/'workbench-checkpoint.json').is_file():
         record=checkpoint_record(root,expected=expected);folder=root/'pretrained_model'
     else:
         required=['config.json','model.safetensors','policy_preprocessor.json','policy_postprocessor.json']
         if any(not (folder/name).is_file() for name in required):raise DataError('CHECKPOINT_INCOMPLETE','policy','Official local model/config/processors required')
-        paths=folder.rglob('*') if read_json(folder/'config.json').get('type')=='simvla' else folder.iterdir()
-        files={p.relative_to(folder).as_posix():file_sha256(p) for p in paths if p.is_file()}
+        files = _artifact(folder, recursive=read_json(folder/'config.json').get('type')=='simvla')['files']
         if expected is not None and digest(files)!=expected:raise DataError('INPUT_CHANGED','policy','Official artifact identity differs')
         record={'external_official':True,'control_contract':None,'files':files,'step':None}
     config=read_json(folder/'config.json')
@@ -521,11 +511,9 @@ def real_control_blockers(record):
     """Report provenance gaps independently of model and Scene compatibility."""
     if record.get('external_official') or not record.get('control_contract'):
         return ['unverified_control_contract']
-    # Older Workbench seals already carry the exact order, unit and timing.
-    if 'real_control_evidence' in record:
-        evidence = record['real_control_evidence']
-        if not isinstance(evidence, dict) or evidence.get('verified') is not True or evidence.get('reasons'):
-            return ['unverified_training_lineage']
+    evidence = record.get('real_control_evidence')
+    if not isinstance(evidence, dict) or evidence.get('verified') is not True or evidence.get('reasons') != []:
+        return ['unverified_training_lineage']
     return []
 
 
@@ -537,57 +525,6 @@ def _policy_features_match(config, cameras):
 
     inputs = {'observation.state': (6,), **{'observation.images.'+name: (3,480,640) for name in cameras}}
     return shapes('input_features') == inputs and shapes('output_features') == {'action': (6,)}
-
-
-def calibration_policy_review(workspace, *, scene_identity, calibration_sha256, robot_model_sha256, execution_basis_sha256=None):
-    """Read closed local checkpoints, without inference, device access or execution approval."""
-    rows = []
-    policy_root = Path(workspace) / 'policy'
-    for root in sorted(policy_root.glob('*/checkpoints/*')):
-        if root.is_symlink() or not (root/'workbench-checkpoint.json').is_file():
-            continue
-        label = f'{root.parent.parent.name} / {root.name}'
-        try:
-            if not root.resolve().is_relative_to(policy_root.resolve()):
-                raise ValueError('체크포인트 경로가 작업 공간 밖을 가리킵니다.')
-            record = checkpoint_record(root)
-            contract = record.get('control_contract')
-            expected, differences = _compare_control(
-                contract, scene_identity=scene_identity, calibration_sha256=calibration_sha256,
-                robot_model_sha256=robot_model_sha256, execution_basis_sha256=execution_basis_sha256)
-            differences.extend(real_control_blockers(record))
-            config = read_json(root/'pretrained_model/config.json')
-            if not _policy_features_match(config, expected['cameras']):
-                differences.append('features')
-            if any(config.get(key) for key in ('adapt_to_pi_aloha', 'use_delta_joint_actions_aloha')):
-                differences.append('delta_action')
-            processors = digest({key: value for key, value in record['files'].items()
-                                 if key.startswith(('pretrained_model/policy_preprocessor',
-                                                    'pretrained_model/policy_postprocessor'))})
-            # A new Scene cannot prove identical camera extrinsics from image shape alone.
-            uncertain = []
-            if 'calibration_sha256' in differences or 'execution_basis_sha256' in differences:
-                uncertain.append('부호·영점·Sim / Real 오차 보정')
-            if 'scene_identity' in differences:
-                uncertain.append('카메라 배치')
-            status = '실물 보류 · ' + ', '.join(differences) if differences else '계약 일치 · 구동 승인 별도'
-            unresolved = scene_identity is None and calibration_sha256 is None
-            if unresolved:
-                status = '대상 미확정 · Scene과 사용할 보정본을 선택하세요.'
-            elif uncertain:
-                status += ' · ' + ', '.join(uncertain) + ' 재검증 필요'
-            io = '6축 rad · 명령 전 상태 → 절대 목표 · 30 Hz' if not set(differences).intersection(
-                ('joint_order', 'action', 'observation', 'control_hz', 'features', 'delta_action', 'coordinate_space')
-            ) else '관절·제어 계약 확인 필요'
-            rows.append(dict(path=str(root), step=record['step'], contract=contract,
-                             processor_sha256=processors, differences=differences,
-                             real_status='unresolved' if unresolved else 'blocked' if differences else 'contract_match',
-                             summary=f'{label} · {record["step"]:,} step · {io} · 처리기 {processors[:12]} · {status}'))
-        except (ValueError, OSError, TypeError, KeyError, AttributeError, RuntimeError) as error:
-            rows.append(dict(path=str(root), step=None, contract=None, processor_sha256=None,
-                             differences=['checkpoint_integrity'], real_status='blocked',
-                             summary=f'{label} · 실물 보류 · {error}'))
-    return rows
 
 
 def policy_inputs(plan,urdf_sha256):

@@ -13,7 +13,6 @@ from .scene_inputs import SceneInputs
 from .view import ppm_image
 from ..robot.calibration import JOINTS
 from .jobs import BackendJob
-from .paths import save_session_recipe
 from .theme import action_icon
 
 
@@ -440,7 +439,7 @@ class CapturePage(QWidget):
                 raise ValueError('이 운용에는 Side/Wrist 카메라가 필요합니다. 장치 설정에서 두 카메라를 선택하세요.')
             if manual:
                 if data['stage'] != 'capture_session':
-                    raise ValueError('일반 Teleop은 Leader/Follower Precision 구성이 필요합니다')
+                    raise ValueError('일반 Teleop은 Leader/Follower 하드웨어 캘리브레이션 구성이 필요합니다')
                 data['inputs'].pop('project', None)
                 opts.update(purpose='manual', record_control=False, direct_sight=purpose == 'manual')
                 if opts['direct_sight']:
@@ -456,7 +455,7 @@ class CapturePage(QWidget):
                     opts.update(purpose='capture', record_control=purpose == 'capture')
 
             self.last_progress={};self.operation_message.clear();self.operation_message.hide();self.teleop_hint.hide()
-            path = save_session_recipe(self.workspace / 'capture', 'session', data)
+            path = self.client.session_recipe(self.workspace / 'capture', 'session', data)
             self.client.connect_session(path)
             if manual:
                 self.session_label.setText('일반 Teleop · 촬영/제어 기록 꺼짐')

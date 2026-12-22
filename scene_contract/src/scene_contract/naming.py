@@ -68,13 +68,3 @@ def numbered_path(parent,prefix,*,digits=3,suffix=''):
         if not any(candidate.exists() or candidate.is_symlink() for candidate in candidates):
             return path
         index+=1
-
-
-def check_storage_available(workspace):
-    marker=Path(workspace)/'.storage-migration-in-progress'
-    if marker.exists():
-        import json
-        try:owner=json.loads(marker.read_text()).get('pid')
-        except (ValueError,OSError):owner=None
-        if owner==os.getpid():return
-        raise RuntimeError('Storage migration in progress; wait for verification or restore before opening this Workspace')

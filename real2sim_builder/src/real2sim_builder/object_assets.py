@@ -472,7 +472,6 @@ def publish_object_asset(project,manifest,*,source_project=None):
 def archive_object_asset(project, manifest, *, permanent=False):
     """Remove one shared Asset ID from the catalogue and reserve its issued versions."""
     import fcntl
-    from .candidate import _legacy_owner_active
     from .capture_archive import _mentions
 
     with library_write(project) as library, ExitStack() as locks:
@@ -498,8 +497,6 @@ def archive_object_asset(project, manifest, *, permanent=False):
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError as error:
                 raise RuntimeError(f'{root.name} 작업을 마친 뒤 자산을 정리하세요.') from error
-            if _legacy_owner_active(working / 'run.lock'):
-                raise RuntimeError(f'{root.name} 작업을 마친 뒤 자산을 정리하세요.')
         for root in sorted(roots):
             candidates = root / 'scratch/agent'
             references = [root / 'working/current_scene.yaml', root / 'input/reconstruction.yaml']

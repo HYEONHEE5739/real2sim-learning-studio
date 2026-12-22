@@ -1,5 +1,6 @@
 """Saved Recipe editor state. A buffer is never a runnable configuration."""
 import hashlib
+import os
 from pathlib import Path
 import yaml
 from PyQt6.QtCore import Qt,pyqtSignal,QRegularExpression,QIODevice,QSaveFile
@@ -69,27 +70,40 @@ class RecipeEditor(QWidget):
         data = self.data()
         fn(data)
         self.set_data(data)
-    def save(self,path=None):
-        target=Path(path).resolve() if path else self.path
-        if target is None:raise ValueError('저장 위치를 선택하세요')
-        # Never overwrite historical evidence or original project Recipes.
+
+    def check_save_target(self, target, *, workspace=None):
+        """Only a deliberately opened, still-present file is eligible for editing."""
+        from ..recipe import output_conflict
         from .paths import protected_destination
-        if protected_destination(target,backend_python=self.backend_python) or ('docs' in target.parts and 'evidence' in target.parts and target.exists()):
+
+        editing = target == self.path and self.saved_sha256 and target.is_file() and not target.is_symlink()
+        if not editing and os.path.lexists(target):
+            raise ValueError(output_conflict(target))
+        if protected_destination(target, backend_python=self.backend_python, workspace=workspace) or (
+                'docs' in target.parts and 'evidence' in target.parts and target.exists()):
             raise ValueError('보존 자료입니다. 다른 이름으로 저장하세요')
-        if target == self.path and self.saved_sha256 and target.exists():
+        return editing
+
+    def save(self,path=None):
+        from .paths import save_new_script
+
+        target=Path(path).absolute() if path else self.path
+        if target is None:raise ValueError('저장 위치를 선택하세요')
+        content=self.text.toPlainText().encode('utf-8')
+        if self.check_save_target(target):
             if self.disk_sha256() != self.saved_sha256:
                 raise ValueError('Recipe가 변경되었습니다. 파일을 다시 불러오거나 다른 이름으로 저장하세요.')
-        target.parent.mkdir(parents=True,exist_ok=True)
-        file=QSaveFile(str(target))
-        if not file.open(QIODevice.OpenModeFlag.WriteOnly):
-            raise OSError(file.errorString())
-        content=self.text.toPlainText().encode('utf-8')
-        if file.write(content)!=len(content):
-            reason=file.errorString()
-            file.cancelWriting()
-            raise OSError(reason)
-        if not file.commit():
-            raise OSError(file.errorString())
+            file=QSaveFile(str(target))
+            if not file.open(QIODevice.OpenModeFlag.WriteOnly):
+                raise OSError(file.errorString())
+            if file.write(content)!=len(content):
+                reason=file.errorString()
+                file.cancelWriting()
+                raise OSError(reason)
+            if not file.commit():
+                raise OSError(file.errorString())
+        else:
+            save_new_script(target,content)
         self.saved_sha256 = hashlib.sha256(content).hexdigest()
         self.path=target;self.dirty=False;self.state='저장됨';self.label.setText('저장됨 · '+target.name);self.changed.emit()
 

@@ -31,26 +31,9 @@ def project_busy(project):
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             return True
-        return _legacy_owner_active(working / 'run.lock')
+        return False
     finally:
         os.close(fd)
-
-
-def _legacy_owner_active(marker):
-    if not marker.exists():
-        return False
-    owner = marker.read_text().strip()
-    if owner.startswith('flock '):
-        return False  # Caller already holds the OS lock.
-    if not owner.isdecimal() or int(owner) <= 0:
-        return True
-    try:
-        os.kill(int(owner), 0)
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        pass
-    return True
 
 
 @contextmanager
@@ -61,25 +44,17 @@ def exclusive(project):
         yield
         return
     working = project.root / 'working'
-    marker = working / 'run.lock'
     fd = os.open(working, os.O_RDONLY)
     try:
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError as error:
             raise RuntimeError('Project is busy; stop the active worker before editing') from error
-        if _legacy_owner_active(marker):
-            raise RuntimeError('Project is busy or has an unresolved legacy owner')
-        # Atomic replacement avoids an empty owner marker after abrupt exit.
-        tmp = working / '.writer-owner.tmp'
-        tmp.write_text('flock ' + str(os.getpid()))
-        os.replace(tmp, marker)
         token = _held_projects.set(_held_projects.get() | {owner})
         try:
             yield
         finally:
             _held_projects.reset(token)
-            marker.unlink(missing_ok=True)
     finally:
         os.close(fd)
 
@@ -144,8 +119,7 @@ class Candidate:
                 write(root / 'alignment_source.yaml', scene)
             write(root / 'candidate_scene.yaml', scene)
             write(root / 'candidate.json', {'scope': scope, 'base_scene_sha256': sha(root / 'candidate_scene.yaml'), 'id': name, 'status': 'OPEN', 'base_signature': current_signature, 'source_revision': source_revision, 'base_exists': (project.root / 'working/current_scene.yaml').exists(),
-                                            'pending_capture_selection': pending_capture_selection,
-                                            'evidence_layout': 'manifest/1'})
+                                            'pending_capture_selection': pending_capture_selection})
         return cls(project, name)
 
     @property

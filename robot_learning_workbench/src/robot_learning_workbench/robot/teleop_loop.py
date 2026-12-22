@@ -31,7 +31,6 @@ class TeleoperationLoop:
         self.stop_result = None
         self.stop_error = None
 
-        self.pending_start = None
         self.incomplete_records = deque(maxlen=32)
 
     @property
@@ -45,14 +44,8 @@ class TeleoperationLoop:
             if self.recording_error:
                 raise ValueError('Control recording failed; close this session before reconnecting')
             if self.thread and self.thread.is_alive():
-                # During the hold only the owner thread may read the two devices.
-                motion = self.control.motion
-                if (request is None or not motion or not motion.settled
-                        or self.pending_start or self.stopped.is_set()):
-                    raise ValueError('Teleoperation already active')
-                self.pending_start = request
-                return
-            self.thread = self.pending_start = None
+                raise ValueError('Teleoperation already active')
+            self.thread = None
             self.stop_result = None
             self.stop_error = None
             self.error = None
@@ -89,10 +82,9 @@ class TeleoperationLoop:
                         raise DeviceError(
                             'teleoperation', 'Control record queue full; no further goals', effect='not_applied'
                         )
-                    request, self.pending_start = self.pending_start, None
                 # Only this thread owns active serial I/O. The observation lock
                 # protects published data, never a potentially blocking SDK call.
-                row = self.control.tick(request)
+                row = self.control.tick()
                 feedback = copy.deepcopy(self.control.last_feedback)
                 with self.lock:
                     self.latest = feedback
@@ -190,7 +182,6 @@ class TeleoperationLoop:
     def request_stop(self):
         self.stopped.set()
         with self.lock:
-            self.pending_start = None
             if not self.thread or not self.thread.is_alive():
                 self.control.offer = None
 

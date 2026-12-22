@@ -8,8 +8,20 @@ from .so101 import (
     fingerprint, mapper_from_metadata,
 )
 
-FILENAME = 'effective_calibration.json'
+FILENAME = 'real_sim_calibration.json'
 SCHEMA = 'so101.device-effective-calibration/1'
+
+
+def scene_correction(entries):
+    """Return the declared Scene correction only. Never pick a stray file from disk."""
+    match = None
+    for entry in entries:
+        name = entry['path'] if isinstance(entry, dict) else entry.path
+        if name == FILENAME:
+            if match is not None:
+                raise ValueError('Scene에 Real/Sim 보정 캘리브레이션이 중복 선언되었습니다.')
+            match = name, entry['sha256'] if isinstance(entry, dict) else entry.sha256
+    return match
 
 
 def device_profile_path(configuration):

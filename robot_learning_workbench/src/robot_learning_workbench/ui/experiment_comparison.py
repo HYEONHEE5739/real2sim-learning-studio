@@ -31,8 +31,6 @@ _REASONS = {**{key: name + ' 다름' for key, name in _FIELDS.items()},
             'same_evaluation': '동일 평가 기록',
             'no_attempts': '기록한 시도 없음', 'baseline_unavailable': '기준 실행 확인 불가',
             'run_unavailable': '후보 실행 확인 불가', 'evaluation_lineage_invalid': '재개 출처 손상'}
-_LEDGERS = {'verified': '종료 지문 일치', 'legacy_unsealed': '구형 원장 · 종료 지문 없음',
-            'summary_only': '요약만 있음'}
 _COLUMNS = ('실행', '성공 / 분모', '미채점', '성공률', '기준 대비', '추론 p95', '성공률 비교')
 
 
@@ -142,7 +140,7 @@ def _evidence(row):
     fields['엔진'] = c.get('engine')
     fields['Scene · Revision'] = c.get('scene_revision')
     fields['Scene'] = c.get('scene_identity')
-    fields['평가 원장'] = _LEDGERS.get(c.get('ledger'), c.get('ledger'))
+    fields['평가 원장'] = '원장 확인 완료' if c.get('ledger') == 'verified' else None
     fields['성공률 분모'] = outcomes.get('denominator')
     if pick := outcomes.get('pick_release'):
         fields['집기 후 놓기'] = f"{pick['successes']}/{pick['measured']}회 확인 · 미확인 {pick['unknown']}회"

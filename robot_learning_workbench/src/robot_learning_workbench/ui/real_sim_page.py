@@ -1,23 +1,84 @@
 """Scene/engine selection, supervised Leader control and measured Follower→Sim views."""
 from pathlib import Path
+from os.path import samestat
+from hashlib import sha256
 import math
+from html import escape
 from ..robot.calibration import JOINTS
 from PyQt6.QtGui import QPixmap,QDesktopServices
-from PyQt6.QtCore import QTimer,QSize,QProcess,QUrl
-from PyQt6.QtWidgets import (QAbstractItemView,QApplication,QCheckBox,QComboBox,QGridLayout,QHBoxLayout,QLabel,
-                             QPlainTextEdit,QPushButton,QTableWidgetItem,QVBoxLayout,QWidget)
+from PyQt6.QtCore import QTimer,QSize,QProcess,QUrl,Qt
+from PyQt6.QtWidgets import (QApplication,QFileDialog,QComboBox,QDialog,QGridLayout,QHBoxLayout,QLabel,
+                             QPlainTextEdit,QPushButton,QVBoxLayout,QWidget)
 from .view import ppm_image
 from .jobs import BackendJob
-from .paths import save_session_recipe
 from .session_client import SessionClient
-from .snapshot_table import SnapshotTable
 from .view import LiveCameraView,LiveSessionLayout,LiveCameraArea,ToggleSwitch
 from .theme import action_icon
 
 
+def review_recording(parent, review):
+    """Approve a single preview sheet, explicitly choose local fitting, or cancel."""
+    sheet = Path(review['sheet'])
+    original = sheet.lstat()
+    raw = sheet.read_bytes()
+    image = QPixmap()
+    if sha256(raw).hexdigest() != review['sheet_sha256'] or not image.loadFromData(raw):
+        raise ValueError('비교 이미지를 확인할 수 없습니다. 정밀 정합을 다시 시작하세요.')
+    dialog = QDialog(parent)
+    dialog.setWindowTitle('정밀 정합 · 비교 이미지 검토')
+    layout = QVBoxLayout(dialog)
+    preview = QLabel()
+    preview.setAlignment(Qt.AlignmentFlag.AlignCenter)
+    size = dialog.screen().availableGeometry()
+    preview.setPixmap(image.scaled(min(900,int(size.width()*.75)), min(530,int(size.height()*.5)),
+                                   Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation))
+    layout.addWidget(preview)
+    settings = QHBoxLayout()
+    layout.addLayout(settings)
+    inspect = QPushButton('원본 크기로 열기')
+    inspect.clicked.connect(lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(str(sheet))))
+    settings.addWidget(inspect)
+    settings.addWidget(QLabel('Codex CLI 모델'))
+    models = QComboBox()
+    models.addItems(review['models'])
+    models.setEditable(not models.count())
+    settings.addWidget(models,1)
+    note = QLabel((review.get('reason') or '') +
+                  ' 전송을 선택하면 위 Side 비교 이미지 한 장만 모델에 보냅니다. 검증 자세와 Wrist 영상은 제외합니다.')
+    note.setWordWrap(True)
+    layout.addWidget(note)
+    actions = QHBoxLayout()
+    layout.addLayout(actions)
+    send = QPushButton('비교 이미지 1장 전송 후 정밀 정합')
+    send.setEnabled(bool(models.count()))
+    models.currentTextChanged.connect(lambda name: send.setEnabled(bool(name.strip())))
+    send.clicked.connect(dialog.accept)
+    local = QPushButton('로컬 정합만 진행')
+    local.clicked.connect(lambda: dialog.done(2))
+    cancel = QPushButton('취소')
+    cancel.clicked.connect(dialog.reject)
+    for button in (send, local, cancel):
+        button.setAutoDefault(False)
+        actions.addWidget(button)
+    cancel.setDefault(True)
+    try:
+        choice = dialog.exec()
+        if choice == 2:
+            return {'model': None}
+        if choice == QDialog.DialogCode.Accepted and models.currentText().strip():
+            return {'model': models.currentText().strip()}
+        # A concurrent review may already own a new preview with identical pixels.
+        if (sheet == Path(parent.recording_folder)/'preview.png' and not sheet.is_symlink()
+                and sheet.is_file() and samestat(sheet.lstat(), original) and sheet.read_bytes() == raw):
+            sheet.unlink()
+        return None
+    finally:
+        dialog.deleteLater()
+
+
 class RealSimPage(QWidget):
     def __init__(self,python,modules,workspace,parent=None):
-        super().__init__(parent);self.workspace=Path(workspace);self.template=None;self.project=None;self.last_progress={};self.selection_key=None;self.recipe_path=None
+        super().__init__(parent);self.workspace=Path(workspace);self.template=None;self.project=None;self.last_progress={};self.selection_key=None
         self.selected_correction = {}
         self.pending_setup_stamp = None
         self.catalog_loaded = False
@@ -31,7 +92,7 @@ class RealSimPage(QWidget):
         box.addLayout(choices)
         self.calibration = QComboBox()
         self.p2_selection = QComboBox()
-        for label,combo in [('장치 · 관절 보정',self.calibration),('오차 보정',self.p2_selection)]:
+        for label,combo in [('하드웨어 캘리브레이션',self.calibration),('Real/Sim 보정 캘리브레이션',self.p2_selection)]:
             choices.addWidget(QLabel(label))
             choices.addWidget(combo,1)
             combo.currentIndexChanged.connect(self.load_selected)
@@ -57,57 +118,52 @@ class RealSimPage(QWidget):
         box.addLayout(correction_row)
         self.correction_toggle.toggled.connect(
             lambda enabled: self.send('sim_joint_correction', {'enabled':enabled}))
-        actions=self.session_layout.actions;self.connect_button=QPushButton('Real/Sim 연결 · Teleop');self.capture_button=QPushButton('Capture');self.stop_button=QPushButton('중단')
-        self.connect_button.setObjectName('primaryAction');self.stop_button.setObjectName('stopAction')
-        for b in(self.connect_button,self.capture_button,self.stop_button):actions.addWidget(b,1)
-        for b,icon in[(self.connect_button,'connect'),(self.capture_button,'capture'),(self.stop_button,'stop')]:b.setIcon(action_icon(icon));b.setIconSize(QSize(21,21));b.setMinimumHeight(42)
-        self.connect_button.clicked.connect(self.connect_session);self.capture_button.clicked.connect(lambda:self.send('session_snapshot'));self.stop_button.clicked.connect(self.cancel_run)
         self.recording_folder = ''
-        self.record = QPushButton('오차 보정용 20초 녹화')
-        self.wrist = QCheckBox('Wrist 포함')
+        self.record_pending = None
+        self.refining = False
+        self.published_scene = None
+        self.connect_button = QPushButton('Real/Sim 연결 · Teleop')
+        self.record = QPushButton('녹화 시작')
+        self.stop_button = QPushButton('Teleop 중단 · 연결 해제')
+        self.connect_button.setObjectName('primaryAction')
+        self.stop_button.setObjectName('stopAction')
+        for button, icon in ((self.connect_button,'connect'), (self.record,'record'), (self.stop_button,'stop')):
+            button.setIcon(action_icon(icon))
+            button.setIconSize(QSize(21,21))
+            button.setMinimumHeight(42)
+            self.session_layout.actions.addWidget(button,1)
+        self.connect_button.clicked.connect(self.connect_session)
+        self.record.clicked.connect(self.record_click)
+        self.stop_button.clicked.connect(self.cancel_run)
         self.record_info = QLabel()
         self.record_info.setWordWrap(True)
+        self.discard = QPushButton('녹화 취소')
+        self.discard.clicked.connect(lambda: self.record_command('p2_cancel'))
+        self.choose_folder = QPushButton('녹화 폴더 선택')
+        self.choose_folder.clicked.connect(self.select_recording)
         self.copy_folder = QPushButton('경로 복사')
+        self.copy_folder.clicked.connect(lambda:QApplication.clipboard().setText(self.recording_folder))
         self.open_folder = QPushButton('폴더 열기')
+        self.open_folder.clicked.connect(lambda:QDesktopServices.openUrl(QUrl.fromLocalFile(self.recording_folder)))
+        self.refit_button = QPushButton('정밀 정합 · 새 Scene 만들기')
+        self.refit_button.clicked.connect(self.refine_scene)
         recording = QHBoxLayout()
-        for widget in (self.record,self.wrist,self.record_info,self.copy_folder,self.open_folder):
+        for widget in (self.record_info,self.discard,self.choose_folder,self.copy_folder,self.open_folder,self.refit_button):
             recording.addWidget(widget,int(widget is self.record_info))
         box.addLayout(recording)
-        self.record.clicked.connect(self.record_click)
-        self.copy_folder.clicked.connect(lambda:QApplication.clipboard().setText(self.recording_folder))
-        self.open_folder.clicked.connect(lambda:QDesktopServices.openUrl(QUrl.fromLocalFile(self.recording_folder)))
-        self.capture_hint=QLabel('Scene과 엔진을 선택하세요.');self.capture_hint.setWordWrap(True);box.addWidget(self.capture_hint)
+        self.capture_hint = QLabel('Scene과 엔진을 선택하세요.')
+        self.capture_hint.setWordWrap(True)
+        box.addWidget(self.capture_hint)
         self.operation_message=QLabel();self.operation_message.setWordWrap(True);box.addWidget(self.operation_message);self.operation_message.hide()
-        self.history_toggle=QPushButton('촬영 · 정밀 정합 (0)')
-        self.history_toggle.setObjectName('ghostAction')
-        self.history_panel=QWidget();details=QVBoxLayout(self.history_panel);details.setContentsMargins(0,0,0,0)
-        details.addWidget(QLabel('이번 실행의 Paired Capture · Real Side / Sim Side / Real Wrist / Sim Wrist'))
-        self.run_folder=QLabel();self.run_folder.setWordWrap(True);self.run_folder.hide();details.addWidget(self.run_folder)
-        self.snapshot_table=SnapshotTable(paired=True,parent=self,python=python);self.snapshot_table.error.connect(self.show_error);details.addWidget(self.snapshot_table,1)
-        self.snapshot_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
-        self.snapshot_table.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
-        self.snapshot_table.insertColumn(self.snapshot_table.columnCount())
-        self.snapshot_table.setHorizontalHeaderItem(self.snapshot_table.columnCount()-1, QTableWidgetItem('정합 사용'))
-        self.snapshot_table.setColumnWidth(self.snapshot_table.columnCount()-1, 86)
-        self.session_layout.set_history(self.history_toggle,self.history_panel,self.snapshot_table,title='촬영 · 정밀 정합')
-        self.refit_inputs = None
-        self.refit_source_key = None
-        self.refit_message = QLabel()
-        self.refit_message.setWordWrap(True)
-        self.refit_message.hide()
-        details.addWidget(self.refit_message)
-        self.refit_button = QPushButton('정밀 정합하기')
-        self.refit_button.setEnabled(False)
-        self.refit_button.setObjectName('primaryAction')
-        self.refit_button.clicked.connect(self.open_reconstruction)
-        self.session_layout.history_dialog.layout().addWidget(self.refit_button)
-        self.history_toggle.clicked.connect(self.refresh_refit_inputs)
+        self.operation_message.linkActivated.connect(
+            lambda _: QDesktopServices.openUrl(QUrl.fromLocalFile(self.report_path)) if self.report_path else None)
+        self.report_path = ''
         self.log=QPlainTextEdit();self.log.hide();box.addWidget(self.log);self.buttons()
         self.catalog_signature=None;self.setup_stamp=None;self.pending_setup_stamp=None;self.catalog_timer=QTimer(self);self.catalog_timer.setInterval(1500);self.catalog_timer.timeout.connect(self.refresh_scenes)
         self.client.log.connect(self.log.appendPlainText)
         self.job.log.connect(self.log.appendPlainText)
     def populate_calibrations(self, options):
-        for box,default in ((self.calibration,'프로젝트 기본값'),(self.p2_selection,'기존 연결 사용 · 직접 선택 시 미적용')):
+        for box,default in ((self.calibration,'프로젝트 기본값'),(self.p2_selection,'Scene 보정 자동 선택')):
             previous = box.currentData()
             box.blockSignals(True)
             box.clear()
@@ -129,41 +185,122 @@ class RealSimPage(QWidget):
         return row['scene'],self.engine.currentData(),self.calibration.currentData(),self.p2_selection.currentData()
 
     def record_click(self):
-        if self.last_progress.get('p2',{}).get('status') == 'recording':
-            self.send('p2_cancel')
-        else:
-            self.send('p2_start',{'wrist':self.wrist.isChecked()})
+        recording = self.last_progress.get('p2', {}).get('status') == 'recording'
+        self.record_command('p2_stop' if recording else 'p2_start')
 
-    def recording_buttons(self, active, available):
+    def record_command(self, kind):
+        if self.record_pending:
+            return
+        try:
+            self.operation_message.hide()
+            self.record_pending = self.client.send(kind,{})
+            self.buttons()
+        except Exception as error:
+            self.show_error(str(error))
+
+    def recording_buttons(self, active, available, idle):
         progress = self.last_progress.get('p2',{})
         status = progress.get('status')
         recording = status == 'recording'
         busy = recording or status == 'saving'
-        if folder := progress.get('folder'):
-            self.recording_folder = folder
+        if blocked := self.selected_correction.get('recording_blocked'):
+            reason = blocked
+        elif available:
+            reason = '보정 전 영상을 녹화하려면 오차 보정을 끄고 다시 연결하세요.'
+        elif not self.selected_correction.get('calibration_set'):
+            reason = 'Follower 하드웨어 캘리브레이션을 선택하세요.'
+        elif not active or self.last_progress.get('session_state') != 'TELEOP_ACTIVE':
+            reason = 'Teleop 추종 중에 Side·Wrist를 함께 녹화할 수 있습니다.'
+        else:
+            reason = ''
+        self.record.setText('녹화 종료 · 저장' if recording else '저장 중…' if busy else '녹화 시작')
+        self.record.setEnabled(not self.record_pending and active and (recording or (not busy and not reason)))
+        self.record.setToolTip('녹화를 종료해도 Teleop은 유지됩니다.' if busy else reason)
+        self.discard.setVisible(recording)
+        self.discard.setEnabled(active and not self.record_pending)
+        self.choose_folder.setEnabled(idle)
         for button in (self.copy_folder,self.open_folder):
             button.setVisible(bool(self.recording_folder) and not busy)
             button.setToolTip(self.recording_folder)
-        self.wrist.setEnabled(not busy)
-        self.record.setText('녹화 취소' if recording else '오차 보정용 20초 녹화')
-        reason = ''
-        if available:
-            reason = '오차 보정을 끄고 다시 연결하세요.'
-        elif not self.selected_correction.get('calibration_set'):
-            reason = 'Follower 관절 보정본을 선택하세요.'
-        elif not active or self.last_progress.get('session_state') != 'TELEOP_ACTIVE':
-            reason = '오차 보정 전 수집 · Teleop 추종이 시작되면 녹화할 수 있습니다.'
-        elif self.last_progress.get('capture_pending'):
-            reason = '진행 중인 Capture가 끝난 뒤 녹화하세요.'
-        self.record.setEnabled((recording and active) or (not busy and not reason))
-        self.record.setToolTip(reason)
-        if busy:
-            self.capture_button.setEnabled(False)
-        if status:
-            label = {'recording':f"{progress['seconds']:.1f}초 남음",'saving':'저장 확인 중',
-                     'completed':'저장 완료','cancelled':'취소','incomplete':'불완전'}[status]
-            reason = f"{label} · {progress['count']}쌍 · 누락 {progress['dropped']} · {progress.get('error','')}"
-        self.record_info.setText(reason)
+        source = self.scene_combo.currentData()
+        self.refit_button.setEnabled(bool(idle and source and self.recording_folder))
+        self.refit_button.setToolTip('기준 Scene과 녹화 폴더를 선택하세요.' if idle else '연결 해제 후 정합할 수 있습니다.')
+        if self.refining:
+            reason = ('비교 이미지 준비 중…' if self.refining == 'session_refine_preview'
+                      else '녹화 영상을 정합하고 별도 자세로 검증 중…')
+        elif status:
+            label = {'recording':f"녹화 중 · {progress['seconds']:.1f}초",'saving':'저장 확인 중',
+                     'completed':'저장 완료','cancelled':'녹화 취소','incomplete':'저장 미완료'}.get(status,status)
+            detail = progress.get('analysis_hint') if status == 'completed' else progress.get('error')
+            reason = f"{label} · {progress['count']}쌍 · 누락 {progress['dropped']}"
+            if detail:
+                reason += ' · ' + detail
+        elif self.recording_folder:
+            reason = '선택한 녹화 · ' + Path(self.recording_folder).name
+        self.record_info.setToolTip(self.recording_folder or reason)
+        self.record_info.setText(reason or '여러 관절 자세를 보여 주세요. 원하는 시점에 녹화를 종료하세요.')
+
+    def select_recording(self):
+        folder = QFileDialog.getExistingDirectory(self,'정밀 정합용 녹화 폴더',str(self.workspace/'recordings'))
+        if folder:
+            self.recording_folder = folder
+            self.operation_message.hide()
+            self.buttons()
+
+    def refine_scene(self):
+        if self.refit_button.isEnabled():
+            self.refine_job('session_refine_preview')
+
+    def refine_job(self, operation, **options):
+        row = self.scene_combo.currentData()
+        if self.active() or not row or not self.recording_folder:
+            self.refining = False
+            self.buttons()
+            return
+        self.operation_message.hide()
+        self.refining = operation
+        self.buttons()
+        try:
+            self.job.start(operation, project=row['project'], scene=row['scene'],
+                           recording=self.recording_folder, **options)
+        except (RuntimeError, ValueError, OSError) as error:
+            self.refining = False
+            self.buttons()
+            self.show_error(str(error))
+
+    def refined(self, response):
+        if self.refining == 'session_refine_preview' and response.get('ok') and response['result'].get('sheet'):
+            review = response['result']
+            try:
+                options = review_recording(self, review)
+                if options is not None and not getattr(self.window(),'closing',False):
+                    keys = ('attempt','sheet_sha256','report_sha256')
+                    self.refine_job('session_refine_scene', **options, **{k:review[k] for k in keys})
+                    return
+            except (ValueError, RuntimeError, OSError, KeyError, TypeError) as error:
+                self.show_error(str(error))
+            self.refining = False
+            self.buttons()
+            return
+        self.refining = False
+        self.buttons()
+        if not response.get('ok'):
+            self.show_error(response.get('error',{}).get('message','녹화 정합 실패'))
+            return
+        result = response['result']
+        target = result.get('scene')
+        if result.get('status') == 'PUBLISHED' and target:
+            self.published_scene = str(target)
+            self.refresh_scenes(force=True)
+            message = '정밀 정합 완료 · 새 Scene ' + Path(target).parent.name
+        else:
+            message = '초기 Scene 유지 · ' + (result.get('reason') or result.get('status') or '정합 결과를 확인하세요.')
+        self.report_path = result.get('report') or ''
+        message = escape(message)
+        if self.report_path:
+            message += ' · <a href="result">정합 전후 비교 보기</a>'
+        self.operation_message.setText(message)
+        self.operation_message.show()
 
     def layout_previews(self,index):
         names=('side','sim_side')if index==0 else('wrist','sim_wrist')if index==1 else tuple(self.previews)
@@ -171,100 +308,11 @@ class RealSimPage(QWidget):
             self.preview_grid.removeWidget(panel);panel.hide()
         for i,name in enumerate(names):
             self.preview_grid.addWidget(self.previews[name],i//2,i%2);self.previews[name].show()
-    def refresh_refit_inputs(self):
-        from .builder_facade import CATALOG_ERRORS
-
-        selected = self.scene_combo.currentData()
-        if not selected:
-            self.refit_button.setEnabled(False)
-            if self.refit_inputs:
-                self.refit_inputs.hide()
-            self.refit_message.setText('Real/Sim에서 기준 Scene을 선택하세요.')
-            self.refit_message.show()
-            return
-        try:
-            options = [self.scene_combo.itemData(i) for i in range(self.scene_combo.count())]
-            engine = self.engine.currentData()
-            native_engine = 'isaac' if engine == 'isaaclab' else engine
-            options = [row for row in options if row and row['project'] == selected['project']
-                       and native_engine in row.get('engines', [])]
-            key = (selected['project'], selected['scene'], tuple(row['scene'] for row in options))
-            if self.refit_inputs is None or key != self.refit_source_key:
-                from .builder_facade import make_refit_inputs
-                if self.refit_inputs:
-                    self.refit_inputs.hide()
-                    self.refit_inputs.job.retire()
-                    self.refit_inputs.deleteLater()
-                    self.refit_inputs = None
-                self.refit_inputs = make_refit_inputs(selected['project'],
-                                               selected['scene'], options, self.snapshot_table,
-                                               catalog_job=BackendJob(self.job.python, self))
-                self.refit_source_key = key
-                layout = self.history_panel.layout()
-                layout.insertWidget(layout.indexOf(self.refit_message), self.refit_inputs)
-                self.refit_inputs.source.currentIndexChanged.connect(self.refresh_refit_source)
-                self.refit_inputs.catalog_ready.connect(self.refit_catalog_ready)
-                self.refresh_refit_source()
-            else:
-                self.refit_inputs.show()
-                if self.refit_inputs.identity:
-                    self.refit_button.setEnabled(False)
-                    self.refit_inputs.load_captures()
-                else:
-                    self.refresh_refit_source()
-        except (*CATALOG_ERRORS, RuntimeError) as error:
-            self.refit_message.setText(str(error))
-            self.refit_message.show()
-
-    def refresh_refit_source(self):
-        try:
-            self.refit_button.setEnabled(False)
-            self.refit_inputs.change_source()
-            self.refit_message.setText('정합에 사용할 촬영 목록을 읽는 중…')
-            self.refit_message.show()
-        except (OSError, ValueError, KeyError, TypeError, RuntimeError) as error:
-            self.refit_message.setText(str(error))
-            self.refit_message.show()
-
-    def refit_catalog_ready(self, error):
-        if self.scene_combo.currentData():
-            self.refit_message.setText(error)
-            self.refit_message.setVisible(bool(error))
-            self.refit_button.setEnabled(not error and bool(self.refit_inputs.identity))
-
-    def open_reconstruction(self):
-        if self.active() or not self.refit_inputs or not self.refit_inputs.identity or self.refit_inputs.loading:
-            return
-        try:
-            from .builder_facade import reconstruction_dialog
-            request = self.refit_inputs.request()
-            dialog = reconstruction_dialog(self.refit_inputs.project.root, self.job.python,
-                self.session_layout.history_dialog, refit=True, source_scene=self.refit_inputs.source.currentData(),
-                refit_request=request, engine=self.engine.currentData())
-            try:
-                dialog.exec()
-            finally:
-                dialog.deleteLater()
-        except Exception as error:
-            self.refit_message.setText(str(error))
-            self.refit_message.show()
-
-    def sync_capture_history(self):
-        self.history_toggle.setText(f'촬영 · 정밀 정합 ({len(self.rows)})')
-        if self.session_layout.history_dialog.isVisible():
-            self.refresh_refit_inputs()
-
-    def reset_capture_history(self):
-        self.snapshot_table.reset()
-        self.run_folder.hide()
-        self.sync_capture_history()
-    @property
-    def rows(self):return self.snapshot_table.rows
     def active(self):return self.client.active()
     def stop_timers(self):self.client.timer.stop();self.catalog_timer.stop()
     def refresh_scenes(self,force=False):
         if getattr(self.window(),'closing',False):return
-        if self.active()or self.job.process.state()!=QProcess.ProcessState.NotRunning:return
+        if self.refining or self.active()or self.job.process.state()!=QProcess.ProcessState.NotRunning:return
         paths=set((self.workspace/'scenes').glob('*/project.yaml'))
         for index in range(self.scene_combo.count()):
             row=self.scene_combo.itemData(index)
@@ -294,22 +342,17 @@ class RealSimPage(QWidget):
         if hasattr(self,'catalog_timer') and not getattr(self.window(),'closing',False):
             self.catalog_timer.start();self.refresh_scenes()
     def buttons(self):
-        from PyQt6.QtCore import QProcess
-        idle=not self.active()and self.job.process.state()==QProcess.ProcessState.NotRunning
+        idle=not self.refining and not self.active() and self.job.process.state()==QProcess.ProcessState.NotRunning
         self.calibration.setEnabled(idle);self.p2_selection.setEnabled(idle)
         self.scene_combo.setEnabled(idle);self.engine.setEnabled(idle)
-        self.refit_button.setEnabled(idle and self.scene_combo.currentData() is not None)
         self.client.teleop_button(self.connect_button, self.last_progress, self.client.running,
                                   idle and self.template is not None, 'Real/Sim 연결 · Teleop')
-        self.capture_button.setEnabled(self.client.running and not self.client.cancel_requested and self.last_progress.get('capture_request_allowed',False) and self.last_progress.get('session_state') != 'ALIGNING')
-        waiting=self.last_progress.get('capture_pending')and not self.last_progress.get('capture_request_allowed')
-        full=self.last_progress.get('capture_queue_capacity')and self.last_progress.get('capture_queue_size',0)>=self.last_progress['capture_queue_capacity']
-        self.capture_button.setText(('대기열 가득 참'if full else'캡처 중…')if waiting else'캡처');self.stop_button.setEnabled(self.active())
+        self.stop_button.setEnabled(self.active())
         active = self.client.running and not self.client.cancel_requested
         status = self.last_progress.get('joint_correction', self.selected_correction if self.template else {})
         toggle = self.correction_toggle
         available = status.get('available', False)
-        self.recording_buttons(active,available)
+        self.recording_buttons(active,available,idle)
         toggle.setEnabled(active and available and self.last_progress.get('session_state') in ('OBSERVING','TELEOP_ACTIVE'))
         toggle.blockSignals(True)
         toggle.setChecked(bool(status.get('enabled',False)))
@@ -319,7 +362,7 @@ class RealSimPage(QWidget):
             suffix = (' · 적용 중' if status.get('enabled') else ' · 꺼짐') if active else ' · 연결 시 적용'
             message = label + suffix
         else:
-            message = status.get('reason') or 'P2 미적용'
+            message = status.get('reason') or 'Real/Sim 보정 미적용'
         if self.template and (ref := self.selected_correction.get('calibration_set')):
             from .pipeline_scripts import calibration_note
             message = calibration_note(ref, 'paired_session', {}, {}) + ' · ' + message
@@ -341,7 +384,7 @@ class RealSimPage(QWidget):
             self.measured.setText('Follower 측정값 (rad) · —')
             self.measured.setToolTip('')
             self.simulated.setText('Sim 관절값 (rad) · —')
-            self.reset_capture_history();self.buttons();return
+            self.recording_folder = '';self.buttons();return
         if row:
             allowed=row.get('engines',[])
             self.engine.blockSignals(True)
@@ -357,9 +400,12 @@ class RealSimPage(QWidget):
             watched.extend(Path(row['project'])/p for p in row.get('engine_config',{}).values())
             stamp=(selection,self.file_stamps(watched),self.correction_stamp())
             if self.template is not None and stamp==self.setup_stamp:self.buttons();return
-            self.template=None;self.project=None;self.last_progress={};self.buttons()
-            if selection!=self.selection_key:self.reset_capture_history()
+            self.template=None;self.project=None;self.last_progress={}
+            self.selected_correction = {}
+            if self.selection_key and selection[0] != self.selection_key[0]:
+                self.recording_folder = ''
             self.selection_key=selection
+            self.buttons()
             if self.job.process.state()!=QProcess.ProcessState.NotRunning:
                 return
             self.pending_setup_stamp=stamp
@@ -367,7 +413,11 @@ class RealSimPage(QWidget):
                            calibration_configuration=selection[2],p2_configuration=selection[3] or None,enabled=selection[3] is not False)
     def loaded(self,response):
         if getattr(self.window(),'closing',False):return
+        if self.refining:
+            self.refined(response)
+            return
         if not response.get('ok'):
+            self.published_scene = None
             if self.pending_setup_stamp and self.selection_key != self.pending_setup_stamp[0]:
                 self.load_selected()
                 return
@@ -381,7 +431,14 @@ class RealSimPage(QWidget):
             for row in rows:
                 self.scene_combo.addItem(row['name']+' · '+row['revision']+' · '+row['project_id']+' / '+', '.join(row['engines']),row)
             index = -1
-            if previous:
+            if self.published_scene:
+                index = next((i for i, row in enumerate(rows) if row['scene'] == self.published_scene), -1)
+                self.published_scene = None
+                if index >= 0:
+                    self.p2_selection.blockSignals(True)
+                    self.p2_selection.setCurrentIndex(0)
+                    self.p2_selection.blockSignals(False)
+            elif previous:
                 keys = ('scene', 'manifest_sha256', 'project_id', 'scene_id')
                 index = next((i for i, row in enumerate(rows)
                               if all(row.get(key) == previous.get(key) for key in keys)), -1)
@@ -413,7 +470,7 @@ class RealSimPage(QWidget):
             self.setup_stamp=pending
             self.template=result['recipe'];self.project={'project':result['project'],'name':result['name']}
             self.selected_correction = result.get('joint_correction', {})
-            self.capture_hint.setText('연결할 준비가 되었습니다.');self.capture_hint.show();self.operation_message.hide();self.buttons()
+            self.capture_hint.setText('연결할 준비가 되었습니다.');self.capture_hint.show();self.buttons()
     def connect_session(self):
         try:
             if self.client.running:
@@ -425,8 +482,8 @@ class RealSimPage(QWidget):
             if self.template is None or not row or not Path(row['scene']).is_file():
                 self.scene_combo.setCurrentIndex(-1)
                 raise ValueError('실행 Scene을 다시 선택하세요.')
-            path = save_session_recipe(self.workspace / 'real_sim', 'real_sim', self.template)
-            self.last_progress={};self.operation_message.hide();self.recipe_path=path;self.client.connect_session(path);self.reset_capture_history()
+            path = self.client.session_recipe(self.workspace / 'real_sim', 'real_sim', self.template)
+            self.last_progress={};self.operation_message.hide();self.client.connect_session(path)
             self.state.setText('CONNECTING · Scene/Follower/Camera 준비 중');self.buttons()
         except Exception as error:self.show_error(str(error))
     def send(self,kind,payload=None):
@@ -437,17 +494,34 @@ class RealSimPage(QWidget):
         self.client.cancel();self.buttons()
         self.capture_hint.setText('중단 요청 전송 · 정지 확인과 연결 해제 대기 중')
     def update_progress(self,progress):
-        self.last_progress.update(progress);p=self.last_progress;self.state.setText(('MEMORY · 합성 시험 / 'if p.get('device_source')=='memory'else'')+p.get('session_state','CONNECTING'));self.buttons()
-        from .view import capture_progress_text
+        if progress.get('p2'):
+            recording = progress['p2']
+            if recording['status'] == 'completed':
+                self.recording_folder = recording.get('folder','')
+            elif recording['status'] == 'recording':
+                self.recording_folder = ''
+        self.last_progress.update(progress)
+        p = self.last_progress
+        state = p.get('session_state','CONNECTING')
+        self.state.setText(('MEMORY · 합성 시험 / ' if p.get('device_source')=='memory' else '')+state)
+        self.buttons()
         phases={'scene_check':'Scene 검사','devices':'장치 연결','cameras':'카메라 준비','sim_initialization':'Sim 초기화','first_frame':'첫 영상 대기'}
-        self.capture_hint.show();self.capture_hint.setText(phases.get(p.get('connection_phase'),'연결 중…')if p.get('session_state')=='CONNECTING'else capture_progress_text(p))
         if self.client.cancel_requested:
-            self.capture_hint.setText('중단 요청 전송 · 정지 확인과 연결 해제 대기 중')
-        elif p.get('p2',{}).get('status') in ('recording','saving'):
-            self.capture_hint.setText('20초 녹화 저장이 끝나면 Capture할 수 있습니다.')
-        elif p.get('session_state')=='CONNECTING' and progress.get('capture_reason'):
-            self.capture_hint.setText(progress['capture_reason'])
-        self.capture_hint.setToolTip(p.get('capture_reason',''))
+            hint = '중단 요청 전송 · 정지 확인과 연결 해제 대기 중'
+        elif state == 'CONNECTING':
+            hint = p.get('capture_reason') or phases.get(p.get('connection_phase'),'연결 중…')
+        elif state == 'ALIGNING':
+            hint = '저속 이동 중 · 추종을 시작한 뒤 녹화할 수 있습니다.'
+        elif (p.get('teleop_offer') or {}).get('action') in ('blocked','move'):
+            from .view import capture_progress_text
+            hint = capture_progress_text(p)
+        elif state == 'TELEOP_ACTIVE':
+            hint = '녹화 종료 후에도 Teleop은 계속됩니다. 저장 완료 후 연결을 해제하고 정밀 정합하세요.'
+        else:
+            hint = p.get('reason') or p.get('teleoperation_reason') or '관측 중 · Teleop을 시작하세요.'
+        self.capture_hint.show()
+        self.capture_hint.setText(hint)
+        self.capture_hint.setToolTip(hint)
         if p.get('q_measured'):
             self.measured.setText('Follower 측정값 (rad) · '+', '.join(f'{q:.4f}' for q in p['q_measured']))
             self.measured.setToolTip('\n'.join(
@@ -470,35 +544,21 @@ class RealSimPage(QWidget):
                 self.previews[n].set_camera_status(('MEMORY 'if p.get('device_source')=='memory'else'REAL ')+n.upper()+f" · {timing.get('received_fps',0)or 0:.1f}FPS · age {timing['age_ms']:.0f}ms"+suffix)
         if p.get('render_timing'):
             for n in('sim_side','sim_wrist'):self.previews[n].set_camera_status('SIM '+n[4:].upper()+f" · render {p['render_timing']['render_ms']:.0f}ms · age {p['render_timing']['age_ms']:.0f}ms")
-        if progress.get('capture_update'):
-            update = progress['capture_update']
-            self.snapshot_table.append(update)
-            self.history_toggle.setText(f'촬영 · 정밀 정합 ({len(self.rows)})')
-            if update.get('phase') in ('REGISTERED', 'FAILED'):
-                self.sync_capture_history()
-        if progress.get('snapshot'):
-            snapshot=progress['snapshot'];self.snapshot_table.append(snapshot)
-            self.sync_capture_history()
-            folder=Path(snapshot['path']).parent
-            self.run_folder.setText('Capture 저장 폴더 · '+folder.name);self.run_folder.setToolTip(str(folder));self.run_folder.show()
         if progress.get('error'):self.show_error(progress['error'])
     def event_received(self,event):
-        if event['kind']=='error'or event['kind']=='command_ack'and event['payload'].get('status')=='rejected':
-            payload=event['payload'];reason=payload.get('reason')or payload.get('message')or str(payload)
-            self.snapshot_table.reject(payload.get('command_id'),reason);self.show_error(reason)
+        payload = event['payload']
+        if event['kind'] == 'command_ack' and self.record_pending and payload.get('command_id') == self.record_pending:
+            self.record_pending = None
+            self.buttons()
+        if event['kind']=='error' or event['kind']=='command_ack' and payload.get('status')=='rejected':
+            self.show_error(payload.get('reason') or payload.get('message') or str(payload))
     def show_preview(self,name,raw):
         if name in self.previews:
             image=ppm_image(raw)
             if not image.isNull():self.previews[name].setPixmap(QPixmap.fromImage(image))
-    def show_error(self,message):self.client.pending_start=None;self.log.appendPlainText(message);self.operation_message.setText(message);self.operation_message.show()
+    def show_error(self,message):self.client.pending_start=None;self.log.appendPlainText(message);self.operation_message.setText(escape(message));self.operation_message.show()
     def ended(self,status):
-        self.snapshot_table.finish_pending('연결 종료: 최종 저장·등록 완료를 확인하지 못했습니다. 원본 저장 경로를 확인하세요.')
-        self.sync_capture_history()
-        handle=self.client.handle
-        if status in('completed','cancelled')and handle and self.recipe_path and self.recipe_path.stem==Path(handle['output_path']).name and not Path(handle['output_path']).exists():
-            try:self.recipe_path.unlink(missing_ok=True)
-            except OSError as error:self.show_error('임시 연결 설정 정리 실패: '+str(error))
-            self.run_folder.hide();self.operation_message.setText('Paired Capture 없이 종료했습니다.' if not self.recording_folder else '녹화 폴더 · '+self.recording_folder);self.operation_message.show()
+        self.record_pending = None
         self.last_progress={};self.state.setText('DISCONNECTED · '+status);self.capture_hint.hide();self.buttons()
         self.simulated.setText('Sim 관절값 (rad) · —')
         for name,view in self.previews.items():view.clear();view.setText('연결 종료');view.set_camera_status(('SIM 'if name.startswith('sim_')else'REAL ')+name.removeprefix('sim_').upper()+' · 연결 종료')

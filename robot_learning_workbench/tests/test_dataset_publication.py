@@ -176,7 +176,7 @@ def test_cancel_after_first_episode_closes_writer_and_preserves_staging(tmp_path
     import pyarrow.parquet as pq
     for p in output.with_name('out.staging').rglob('*.parquet'):pq.read_metadata(p)
     assert before=={p:n.file_sha256(p)for root in roots for p in root.rglob('*')if p.is_file()}
-    with pytest.raises(n.DataError,match='unfinished'):l.materialize(roots[0],output,task='pick cube')
+    with pytest.raises(n.DataError,match='out.staging'):l.materialize(roots[0],output,task='pick cube')
 
 def test_cancel_is_polled_during_video_decode(tmp_path,monkeypatch):
     """A single long video must not postpone Cancel until the Episode ends."""
@@ -444,7 +444,8 @@ def test_owned_publication_reuses_commits_with_canonical_identity(tmp_path, monk
     state = {'seq': 0, 'context': {}}
     observed = []
     opens = []
-    real_open = native.h5py.File
+    import h5py
+    real_open = h5py.File
 
     def file(path, *args, **kwargs):
         if '/segments/' in str(path):
@@ -460,7 +461,7 @@ def test_owned_publication_reuses_commits_with_canonical_identity(tmp_path, monk
         claims = [owner.claim_attempt(segment) for segment in segments]
         for ordinal in (1, 0, 2, 3):
             with monkeypatch.context() as patch:
-                patch.setattr(native.h5py, 'File', file)
+                patch.setattr(h5py, 'File', file)
                 summary = publication.publish_attempt(
                     owner, segments[ordinal], claims[ordinal], episode(), {},
                     {'category': 'max_steps', 'success': False}, events)
@@ -495,9 +496,9 @@ def test_resumed_publication_revalidates_unknown_events(tmp_path):
         event_dir = tmp_path / 'worker'
         event_dir.mkdir()
         (event_dir / 'run.json').write_text('{}')
-        metadata = owner.root / native.read_json(owner.root/'run.json')['metadata_file']
+        metadata = owner.root / 'run.json'
         original = metadata.read_bytes()
-        native.atomic_json(metadata, {'changed': True})
+        native.atomic_json(metadata, dict(native.read_json(metadata), metadata={'changed': True}))
         with pytest.raises(native.DataError, match='metadata identity changed'):
             worker._stage_event(event_dir, {'seq': 0, 'context': {}}, dict(events[0]))
         metadata.write_bytes(original)
@@ -554,7 +555,8 @@ def test_trimmed_analysis_reuses_one_hdf5_handle(tmp_path, monkeypatch, operatio
     catalog = replace(catalog, episodes=(ep,))
     monkeypatch.setattr(review, 'load_catalog', lambda _: catalog)
     monkeypatch.setattr(curation, '_catalog', lambda _: catalog)
-    original = native.h5py.File
+    import h5py
+    original = h5py.File
     opened = []
 
     def file(*args, **kwargs):
@@ -562,7 +564,7 @@ def test_trimmed_analysis_reuses_one_hdf5_handle(tmp_path, monkeypatch, operatio
         opened.append(handle)
         return handle
 
-    monkeypatch.setattr(native.h5py, 'File', file)
+    monkeypatch.setattr(h5py, 'File', file)
     if operation == 'quality':
         result = quality.episode_quality(catalog, ep, {})
         assert result['duration'] == pytest.approx(5 / 30)
@@ -679,11 +681,11 @@ def test_failure_after_one_official_episode_is_not_discoverable_or_directly_read
 
 def test_failed_final_rename_cannot_be_read_even_after_writers_are_closed(tmp_path,monkeypatch):
     cat=source(tmp_path);output=tmp_path/'workspace/dataset/final';output.parent.mkdir(parents=True)
-    rename=l.os.rename
+    rename=l._move
     def failed(a,b):
         if Path(b)==output:raise OSError('publish rename denied')
         return rename(a,b)
-    monkeypatch.setattr(l.os,'rename',failed)
+    monkeypatch.setattr(l,'_move',failed)
     with pytest.raises(OSError,match='publish rename denied'):l.materialize(cat,output,task='pick cube')
     pending=output.with_name('final.staging')
     assert not output.exists()and pending.is_dir()
@@ -692,22 +694,42 @@ def test_failed_final_rename_cannot_be_read_even_after_writers_are_closed(tmp_pa
     renamed=output.parent/'renamed-failure';shutil.copytree(pending,renamed)
     with pytest.raises(n.DataError):n.load_catalog(renamed)
 
+def test_publication_rejects_dangling_link_and_concurrent_empty_directory(tmp_path, monkeypatch):
+    catalog = source(tmp_path)
+    output = tmp_path/'final'
+    output.symlink_to(tmp_path/'missing')
+    with pytest.raises(n.DataError) as conflict:
+        l.materialize(catalog, output, task='pick cube')
+    assert str(output) in str(conflict.value) and not (tmp_path/'missing').exists()
+    output.unlink()
+    move = l._move
+
+    def reserve(old, new):
+        new.mkdir()
+        move(old, new)
+
+    monkeypatch.setattr(l, '_move', reserve)
+    with pytest.raises(n.DataError) as conflict:
+        l.materialize(catalog, output, task='pick cube')
+    assert str(output) in str(conflict.value) and list(output.iterdir()) == []
+
+
 def test_atomic_publish_is_readable_at_the_rename_boundary(tmp_path, monkeypatch):
     catalog = source(tmp_path)
     output = tmp_path / 'final'
-    original_rename = l.os.rename
+    original_rename = l._move
 
     def publication_boundary(old, new):
         if Path(new) != output:
             return original_rename(old, new)
-        assert n.read_json(Path(old) / 'workbench-publication.json')['state'] == 'complete'
+        assert not (Path(old) / 'workbench-publication.json').exists()
         with pytest.raises(n.DataError, match='publication is incomplete'):
             l.lerobot_catalog(old)
         original_rename(old, new)
         assert len(l.lerobot_catalog(new).episodes) == 2
         raise SystemExit('worker stopped directly after rename')
 
-    monkeypatch.setattr(l.os, 'rename', publication_boundary)
+    monkeypatch.setattr(l, '_move', publication_boundary)
     with pytest.raises(SystemExit, match='directly after rename'):
         l.materialize(catalog, output, task='pick cube')
     assert len(l.lerobot_catalog(output).episodes) == 2
@@ -739,7 +761,8 @@ def test_published_and_external_legacy_official_datasets_remain_readable(tmp_pat
     cat=source(tmp_path);base=tmp_path/'workspace/dataset';base.mkdir(parents=True)
     good=l.materialize(cat,base/'good',task='pick cube')
     legacy=base/'external';shutil.copytree(good,legacy)
-    (legacy/'workbench-publication.json').unlink(missing_ok=True)
+    assert not (good/'workbench-publication.json').exists()
+    (legacy/'workbench.json').unlink()
     assert len(n.load_catalog(good).episodes)==2 and len(n.load_catalog(legacy).episodes)==2
     assert {row['name']for row in c.discover_datasets(base.parent)if row['readable']}=={'good','external'}
 
@@ -831,6 +854,13 @@ def test_video_skew_uses_original_joint_clock_and_reports_additional_camera(tmp_
 
 # Hub transfer
 
+def test_upload_never_includes_the_local_execution_summary():
+    from robot_learning_workbench.learning.hub import upload_files
+
+    names = ['execution.log', 'config.json', 'weights/execution.log']
+    assert upload_files(names, 'model') == ['config.json', 'weights/execution.log']
+    assert upload_files(['execution.log', 'meta/info.json'], 'dataset') == ['meta/info.json']
+
 def test_resolve_pins_commit_and_download_reuses_official_cache(tmp_path,monkeypatch):
     from robot_learning_workbench.learning import hub
     calls=[]
@@ -902,7 +932,7 @@ ROOT=Path(__file__).resolve().parents[2]
 def lerobot_dataset_source(tmp_path,name='source',engine='mujoco',dtype='float64',episode_metadata=None,media=None):
     import torch
     # Declared synthetic numerical fixture, not a physical robot/simulation trial.
-    meta=json.loads((ROOT/'docs/evidence/l03-lerobot/input-contracts.json').read_text())[engine]['execution']
+    meta = dict(labelled_execution(None), engine=engine)
     with n.NativeRun(tmp_path/name,copy.deepcopy(meta)) as run:
         seg=run.segment('batch')
         for i in range(2):
@@ -1156,12 +1186,6 @@ def test_exact_train_val_and_frame_range_through_official_factory(tmp_path):
     for batch in DataLoader(official,batch_size=3,shuffle=False,num_workers=0):actual.extend(batch['source.episode_id'])
     assert actual==['e4']*3+['e2']*5
 
-def test_original_video_is_linked_and_clip_offsets_decode_exactly(tmp_path):
-    samples=json.loads((Path(__file__).resolve().parents[2]/'docs/evidence/b02/samples.json').read_text())
-    source=n.import_hdf5(samples['historical_source']['path'],tmp_path/'source',stage='source',groups=['demo_0'])
-    _assert_linked_clip(source, tmp_path)
-
-
 def test_synthetic_video_is_linked_and_clip_offsets_decode_exactly(tmp_path):
     media = {}
     for i, camera in enumerate(('side', 'wrist')):
@@ -1354,8 +1378,6 @@ def test_task_distribution_survives_lerobot_conversion_without_native_file_acces
 
 # Validation episode lineage
 
-VALIDATION_EPISODE_LINEAGE_ROOT=Path(__file__).resolve().parents[2]
-
 def _write_native(path,execution,*,metadata=None,media=None):
     import torch
     with native.NativeRun(path,copy.deepcopy(execution))as owner:
@@ -1374,7 +1396,7 @@ def _write_native(path,execution,*,metadata=None,media=None):
 @pytest.fixture(scope='module')
 def lineage_data(tmp_path_factory):
     root=tmp_path_factory.mktemp('real-native-lineage')
-    execution=json.loads((VALIDATION_EPISODE_LINEAGE_ROOT/'docs/evidence/l03-lerobot/input-contracts.json').read_text())['mujoco']['execution']
+    execution = labelled_execution(None)
     execution.update(stage='source',partition='unpartitioned',rng_policy='source_base_seed_plus_attempt_minus_one',episodes=2)
     execution['model_sha256']=execution['urdf_sha256']
     media = {'side': _three_frame_video(root)}
@@ -1411,7 +1433,7 @@ def _evaluate(monkeypatch,tmp_path,training,validation,*,external=False,checkpoi
     config=SimpleNamespace(input_features={'observation.state':features['observation.state']},
         output_features={'action':features['action']})
     policy=SimpleNamespace(config=config,reset=lambda:None)
-    record={'dataset_path':str(training.root),'dataset_identity':vars(training.identity),
+    record={'dataset_path':str(training.root),'dataset_identity':vars(training.identity), 'dataset_history_complete':not external,
         'control_contract':lerobot.control_contract(training),'step':1,'external_official':external}
     if checkpoint is not None:
         from robot_learning_workbench.learning.policy import checkpoint_record
@@ -1880,8 +1902,8 @@ def test_targeted_feedback_follows_generated_origin_after_merge_and_selection(tm
 
     original = _evaluation_run(tmp_path/'A', outcomes=('failure',))
     resumed = _resume_evaluation(original, tmp_path/'A1')
-    ancestry, partial = n.evaluation_sources(n.load_catalog(resumed))
-    target = dict(evaluations=ancestry, partial=partial, label_version=0, object_id='cube_red',
+    ancestry = n.evaluation_sources(n.load_catalog(resumed))
+    target = dict(evaluations=ancestry, partial=False, label_version=0, object_id='cube_red',
                   frame='workspace', cell=[1,1], seed=17, bounds_m=[[0,0],[.1,.1]])
     inputs = []
     for name, feedback in [('original', None), ('augmented', target)]:
@@ -1995,17 +2017,15 @@ def test_mix_preserves_resumed_feedback_on_both_sides_of_comparison(tmp_path):
         [vars(native.load_catalog(root).identity) for root in (original, resumed)], key=lambda item: item['dataset_id'])
     assert lineage['feedback_history_status'] == 'recorded'
 
-    # The old A2 has lost the link to A. Keep the direct edge without inventing full history.
-    legacy = _resume_evaluation(resumed, tmp_path / 'legacy')
-    record = native.read_json(legacy / 'run.json')
+    damaged = _resume_evaluation(resumed, tmp_path / 'damaged')
+    record = native.read_json(damaged / 'run.json')
     record.pop('evaluation_ancestry')
-    native.atomic_json(legacy / 'run.json', record)
-    partial = dict(spec, feedback_evaluations=[str(legacy)], output={'directory': str(tmp_path / 'partial')})
-    dry = lerobot.materialize_mix(partial, dry_run=True)
-    actual = training_lineage(native.load_catalog(lerobot.materialize_mix(partial)))
-    assert dry['feedback_history_status'] == actual['feedback_history_status'] == 'unknown'
-    assert dry['feedback_evaluations'] == actual['feedback_evaluations'] == sorted(
-        [vars(native.load_catalog(root).identity) for root in (resumed, legacy)], key=lambda item: item['dataset_id'])
+    native.atomic_json(damaged / 'run.json', record)
+    partial = dict(spec, feedback_evaluations=[str(damaged)], output={'directory': str(tmp_path / 'partial')})
+    for dry_run in (True, False):
+        with pytest.raises(native.DataError, match='evaluation_ancestry'):
+            lerobot.materialize_mix(partial, dry_run=dry_run)
+    assert not (tmp_path/'partial').exists()
 
 
 def test_mix_materializes_side_video_with_aligned_saturation_fragments(tmp_path):
@@ -2132,7 +2152,7 @@ def test_expert_two_rounds_through_curation_mix_and_finetune_preparation(tmp_pat
     from robot_learning_workbench.tasks.evaluation import evaluation_execution
 
     board = scene.__wrapped__(tmp_path)
-    settings = n.read_json(ROOT/'docs/evidence/l03-lerobot/input-contracts.json')['mujoco']['execution']
+    settings = labelled_execution(None)
     settings.update(stage='source', scene_identity=vars(board.identity), single_task='pick red cube')
     settings['recording'].update(position_target_policy='saturation_inward_v1', joint_targets_role='applied')
     camera = tmp_path/'demo.mp4'

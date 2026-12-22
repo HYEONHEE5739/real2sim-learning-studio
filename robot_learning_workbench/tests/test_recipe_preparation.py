@@ -40,14 +40,17 @@ def test_hub_download_requires_a_resolved_revision_at_prepare(tmp_path, revision
             prepare_recipe(doc)
 
 def session_recipe(tmp_path):
-    root=Path(__file__).resolve().parents[2];e=root/'docs/evidence/hardware-read-gripper'
-    project=Project.create(tmp_path/'projects','Session project')
-    from test_calibration_contract import INV
-    from test_calibration_contract import CURRENT
-    from test_calibration_contract import device_profile_fixture
-    data=dict(schema_version=1,stage='capture_session',inputs={'project':str(project.root),'device_profile':device_profile_fixture(tmp_path,'follower'),'calibration_profile':INV['roles']['follower']['profile_path'],
-        'leader_device_profile':device_profile_fixture(tmp_path,'leader'),'leader_calibration_profile':INV['roles']['leader']['profile_path'],'camera_config':str(e/'cameras.json'),'robot_model':str(CURRENT)},
-        execution={'device_source':'memory'},output={'directory':str(tmp_path/'session-output')})
+    from test_calibration_contract import CURRENT, fake_device_inputs
+    project = Project.create(tmp_path/'projects', 'Session project')
+    cameras = tmp_path/'cameras.json'
+    cameras.write_text(json.dumps({'cameras': {
+        name: dict(index_or_path='memory:'+name, width=640, height=480, fps=30)
+        for name in ('side', 'wrist')}}))
+    inputs = dict(project=str(project.root), camera_config=str(cameras), robot_model=str(CURRENT))
+    for role, prefix in (('follower', ''), ('leader', 'leader_')):
+        inputs[prefix+'device_profile'], inputs[prefix+'calibration_profile'] = fake_device_inputs(tmp_path, role)
+    data = dict(schema_version=1, stage='capture_session', inputs=inputs,
+                execution={'device_source':'memory'}, output={'directory':str(tmp_path/'session-output')})
     path=tmp_path/'session.yaml';path.write_text(yaml.safe_dump(data));return path,project,data
 
 def test_session_prepared_identity_pins_project_identity_but_allows_new_evidence(tmp_path):
@@ -611,6 +614,23 @@ def test_official_snapshot_file_symlinks_are_hashed_without_copying(tmp_path):
     assert artifact['files']['model.safetensors']==hashlib.sha256(blob.read_bytes()).hexdigest()
     blob.write_bytes(b'changed bytes');assert r._artifact(model)['identity']!=artifact['identity']
 
+def test_execution_summary_is_local_and_only_the_root_name_is_reserved(tmp_path):
+    from robot_learning_workbench.recipe_inputs import _selection_identity
+
+    (tmp_path/'config.json').write_text('{}')
+    nested = tmp_path/'weights'/'execution.log'
+    nested.parent.mkdir()
+    nested.write_text('model payload')
+    initial = r._artifact(tmp_path)
+    selection = _selection_identity(tmp_path, None)
+    (tmp_path/'execution.log').write_text('private local status')
+    assert r._artifact(tmp_path) == initial
+    assert r._artifact(tmp_path, recursive=False)['files'].keys() == {'config.json'}
+    assert _selection_identity(tmp_path, None) == selection
+    assert _selection_identity(tmp_path, None, files=initial['files']) == selection
+    nested.write_text('modified payload')
+    assert _selection_identity(tmp_path, None) != selection
+
 def test_pinned_hub_catalog_uses_local_snapshot_without_network_or_scene(tmp_path):
     official=tmp_path/'snapshot/meta';official.mkdir(parents=True);(official/'info.json').write_text('{}');(tmp_path/'train.json').write_text('{"policy":{"type":"act"}}')
     path=tmp_path/'train.yaml';path.write_text('''schema_version: 1
@@ -637,83 +657,26 @@ def test_replay_preparation_requires_native_recording_not_generic_artifact(tmp_p
     with pytest.raises(r.RecipeError) as exc:r.prepare_recipe(annotation_doc(tmp_path),scene=scene,tasks=recipe_preparation_registry(),inputs={})
     assert exc.value.code=='INPUT_FORMAT_UNSUPPORTED'
 
-def test_workflow_identity_distinguishes_same_basename(tmp_path, scene, monkeypatch):
+def test_preparation_does_not_read_installed_workflow_sources(tmp_path, scene, monkeypatch):
     doc = source_doc(tmp_path)
     tasks = recipe_preparation_registry()
-    original = r.prepare_recipe(doc, scene=scene, tasks=tasks, inputs={})
-    sources = r.workflow_sources(original.effective_settings['code_files'])
-    base = Path(r.__file__).parent
-    changed = base / 'engines/mujoco/control.py'
-    assert sources['robot_learning_workbench/robot/control.py'] == r._sha((base / 'robot/control.py').read_bytes())
-    assert sources['robot_learning_workbench/engines/mujoco/control.py'] == r._sha(changed.read_bytes())
-    # Change only what the hasher observes, without writing into the source tree.
-    read_bytes = Path.read_bytes
-    monkeypatch.setattr(Path, 'read_bytes', lambda path: read_bytes(path) + (b'\n' if path == changed else b''))
-    updated = r.prepare_recipe(doc, scene=scene, tasks=tasks, inputs={})
-    assert updated.code_identity != original.code_identity
-    assert updated.sha256 != original.sha256
-    with pytest.raises(r.RecipeError, match='changed'):
-        r.verify_prepared_inputs(original)
+    engine = Path(r.__file__).parent / 'engines/mujoco/control.py'
+    read = Path.read_bytes
 
-@pytest.mark.parametrize('stage', ['annotation', 'datagen', 'simulation_evaluation'])
-def test_workflow_inputs_pin_attempt_progress_and_mimic_reference(tmp_path, scene, monkeypatch, stage):
-    (tmp_path/'policy').mkdir()
-    (tmp_path/'policy/config.json').write_text('{"type":"act"}')
-    dataset(tmp_path, scene)
-    doc = (
-        annotation_doc(tmp_path) if stage == 'annotation' else
-        source_doc(tmp_path, stage=stage, inputs={
-            'scene': 'scene/scene.json',
-            **({'dataset': 'data'} if stage == 'datagen' else {'policy': 'policy'}),
-        }, execution={
-            'seed': 1047, **({'max_attempts': 2, 'target_successes': 1} if stage == 'datagen' else {'episodes': 1}),
-        }, functions={
-            'acceptance' if stage == 'datagen' else 'success': {
-                'function': 'pick_place.v8_datagen' if stage == 'datagen' else 'pick_place.v8_evaluation',
-                'params': {'object': 'cube_red', 'target': 'cup'},
-            }
-        })
-    )
-    tasks = recipe_preparation_registry()
-    before = r.prepare_recipe(doc, scene=scene, tasks=tasks, inputs={})
-    base = Path(r.__file__).parent
-    sources = before.effective_settings['code_files']
-    changed = base/'attempt_progress.py'
-    assert str(changed) in sources
-    if stage == 'datagen':
-        assert all(str(path) in sources for path in (base/'generation/reference').glob('*.py'))
-        changed = base/'generation/reference/data_generator.py'
-    read_bytes = Path.read_bytes
-    monkeypatch.setattr(Path, 'read_bytes', lambda path: read_bytes(path) + (b'\n' if path == changed else b''))
-    after = r.prepare_recipe(doc, scene=scene, tasks=tasks, inputs={})
-    assert after.code_identity != before.code_identity
-    with pytest.raises(r.RecipeError, match='Task code changed') as exc:
-        r.verify_prepared_inputs(before)
-    assert exc.value.code == 'INPUT_CHANGED'
+    def guarded(path):
+        if path == engine:
+            pytest.fail("Preparing a recipe must not read unrelated engine code")
+        return read(path)
 
-@pytest.mark.parametrize('shared_source', [
-    'real2sim_builder/native_mujoco/model.py', 'scene_contract/so101.py',
-    'robot_learning_workbench/engines/common.py',
-    'robot_learning_workbench/ipc.py', 'robot_learning_workbench/preview.py',
-    'robot_learning_workbench/recipe_inputs.py', 'robot_learning_workbench/tasks/geometry2d.py',
-    'real2sim_builder/mujoco_renderer.py',
-])
-def test_workflow_identity_freezes_moved_implementation(tmp_path, scene, monkeypatch, shared_source):
-    doc = source_doc(tmp_path)
-    before = r.prepare_recipe(doc, scene=scene, tasks=recipe_preparation_registry(), inputs={})
-    files = before.effective_settings['code_files']
-    changed = next(Path(path) for path in files if path.endswith('/' + shared_source))
-    assert r.workflow_sources(files)[shared_source] == r._sha(changed.read_bytes())
+    monkeypatch.setattr(Path, 'read_bytes', guarded)
+    plan = r.prepare_recipe(doc, scene=scene, tasks=tasks, inputs={})
+    r.verify_prepared_inputs(plan)
+    assert 'code_files' not in plan.effective_settings
+    assert plan.code_identity == r.prepare_recipe(doc, scene=scene, tasks=tasks, inputs={}).code_identity
 
-    read_bytes = Path.read_bytes
-    monkeypatch.setattr(Path, 'read_bytes', lambda path: read_bytes(path) + (b'\n' if path == changed else b''))
-    with pytest.raises(r.RecipeError, match='Task code changed'):
-        r.verify_prepared_inputs(before)
-    after = r.prepare_recipe(doc, scene=scene, tasks=recipe_preparation_registry(), inputs={})
-    assert after.code_identity != before.code_identity
 
 @pytest.mark.parametrize('stage', ['convert', 'merge', 'train', 'offline_validation'])
-def test_prepare_pins_publication_for_dataset_consumers(tmp_path, stage):
+def test_dataset_consumers_do_not_hash_implementation_files(tmp_path, stage):
     import yaml
 
     official = tmp_path / 'official/meta'
@@ -739,24 +702,9 @@ def test_prepare_pins_publication_for_dataset_consumers(tmp_path, stage):
         'output': {'directory': 'result'},
     }))
     plan = r.prepare_recipe(r.read_recipe(path))
-    sources = r.workflow_sources(plan.effective_settings['code_files'])
-    publication = Path(r.__file__).parent / 'data/publication.py'
-    assert sources['robot_learning_workbench/data/publication.py'] == hashlib.sha256(publication.read_bytes()).hexdigest()
-    assert 'real2sim_builder/native_mujoco/replay.py' not in sources
+    assert 'code_files' not in plan.effective_settings
+    r.verify_prepared_inputs(plan)
 
-def test_prepare_pins_native_replay_for_mujoco_annotation(tmp_path, scene):
-    from real2sim_builder.native_mujoco import replay
-
-    dataset(tmp_path, scene)
-    annotation = r.prepare_recipe(annotation_doc(tmp_path), scene=scene, tasks=recipe_preparation_registry())
-    source = r.prepare_recipe(source_doc(tmp_path), scene=scene, tasks=recipe_preparation_registry())
-    replay_key = 'real2sim_builder/native_mujoco/replay.py'
-    digest = hashlib.sha256(Path(replay.__file__).read_bytes()).hexdigest()
-    assert r.workflow_sources(annotation.effective_settings['code_files'])[replay_key] == digest
-    assert replay_key not in r.workflow_sources(source.effective_settings['code_files'])
-
-
-# Revision inputs
 
 @pytest.mark.parametrize('stage',['annotation','datagen'])
 @pytest.mark.parametrize('role',['all','train','val'])
@@ -952,11 +900,11 @@ def test_normalized_source_aliases_are_lossless_and_isaac_check_is_lazy(tmp_path
 def test_unbound_pipeline_cannot_borrow_another_devices_default_p2(tmp_path):
     from types import SimpleNamespace
     from robot_learning_workbench.robot.effective_profile import pipeline_profile
-    wrong = tmp_path/'devices/so-101-device/effective_calibration.json'
+    wrong = tmp_path/'devices/so-101-device/real_sim_calibration.json'
     wrong.parent.mkdir(parents=True)
     wrong.write_text('{}')
-    package = SimpleNamespace(root=tmp_path/'scenes/old/exports/initial', files=[])
-    assert pipeline_profile(package, tmp_path/'devices/current/follower.json') is None
+    package = SimpleNamespace(root=tmp_path/'scenes/old/exports/initial', files=[], scene={})
+    assert pipeline_profile(package) is None
 
 
 def test_missing_calibration_set_never_falls_back_to_a_neighbour(tmp_path):
@@ -967,6 +915,6 @@ def test_missing_calibration_set_never_falls_back_to_a_neighbour(tmp_path):
     config = folder/'capture.yaml'
     config.write_text(yaml.safe_dump({'calibration_set':dict(path='../../calibration/arm/r001/calibration.json',
                                                               set_id='arm', revision='r001', sha256='0'*64)}))
-    (folder/'effective_calibration.json').write_text('{}')
+    (folder/'real_sim_calibration.json').write_text('{}')
     with pytest.raises(ValueError, match='보정'):
-        pipeline_profile(SimpleNamespace(root=tmp_path, files=[]), folder/'leader.json', configuration=config)
+        pipeline_profile(SimpleNamespace(root=tmp_path, files=[], scene={}), configuration=config)

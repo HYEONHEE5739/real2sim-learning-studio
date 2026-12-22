@@ -6,31 +6,7 @@ from collections.abc import Mapping
 import copy
 import time
 import numpy as np
-from .calibration import JOINTS, LEGACY_MAPPER, mapper_from_metadata, values
-
-def to_sim(native): return LEGACY_MAPPER.calibrated_to_urdf(values(native))
-
-def observed_positions(mapper, native, raw=None, motor_specs=None):
-    """Decode real feedback without clipping; preserve raw SDK saturation evidence."""
-    convert = getattr(mapper, 'calibrated_to_observation', mapper.calibrated_to_urdf)
-    q = convert(native, raw=raw) if raw is not None and hasattr(mapper,'calibrated_to_observation') else convert(native)
-    if raw is not None and motor_specs is not None:
-        from .calibration import native_from_raw
-        if set(raw) != set(JOINTS) or not np.isfinite(list(raw.values())).all():
-            raise ValueError("Invalid raw feedback packet")
-        entries=getattr(mapper,'profile',{}).get('joints',{})
-        legacy=LEGACY_MAPPER if entries else mapper
-        for n in JOINTS:
-            if n in entries: continue
-            spec=motor_specs[n];cal=spec['calibration']
-            expected=native_from_raw(np.clip(raw[n],cal['range_min'],cal['range_max'])
-                if spec['mode']=='RANGE_0_100' else raw[n],spec)
-            if abs(expected-native[n])>1e-6: raise ValueError(n+': raw/native packet mismatch')
-            unbounded=dict(native);unbounded[n]=native_from_raw(raw[n],spec)
-            q[n]=legacy.calibrated_to_urdf(unbounded)[n]
-    if set(q) != set(JOINTS) or not np.isfinite(list(q.values())).all():
-        raise ValueError('Non-finite or invalid observed joint coordinates')
-    return {n:float(q[n]) for n in JOINTS}
+from .calibration import JOINTS, mapper_from_metadata, values
 
 def measured_vector(q):
     """Six physical joint angles in JOINTS order, before Sim/Real correction."""
@@ -54,7 +30,6 @@ class Stability:
 
     @classmethod
     def for_device(cls, device):
-        # Old partial profiles remain usable for viewing, never as six measured axes.
         entries = getattr(device.precision_mapper, 'profile', {}).get('joints', {})
         return cls(missing_joints=[n for n in JOINTS if n not in entries])
 
@@ -193,30 +168,25 @@ def _format_stability(assessment):
     return ', '.join(reasons) or '자세 안정성 미충족'
 
 
-def _sample_angles(sample, mapper, motor_specs):
-    if 'q_measured' in sample:
-        q = measured_vector(sample['q_measured'])
-        if mapper and sample.get('raw') is not None:
-            decoded = mapper.raw_to_observation(sample['raw'], motor_specs=motor_specs)
-            if not np.allclose(q, [decoded[n] for n in JOINTS], rtol=0, atol=1e-10):
-                raise ValueError('Measured RAW/radian history mismatch')
-        return q.tolist()
-    if 'native' not in sample:
+def _sample_angles(sample, mapper):
+    if 'q_measured' not in sample:
         raise ValueError('실측 관절각 q_measured(rad)가 없습니다.')
-    # Pre-RAW snapshots stored the SDK-native packet.
-    decoded = (observed_positions(mapper, sample['native'], raw=sample.get('raw'), motor_specs=motor_specs)
-               if mapper else to_sim(sample['native']))
-    return [decoded[n] for n in JOINTS]
+    q = measured_vector(sample['q_measured'])
+    if mapper and sample.get('raw') is not None:
+        decoded = mapper.raw_to_observation(sample['raw'])
+        if not np.allclose(q, [decoded[n] for n in JOINTS], rtol=0, atol=1e-10):
+            raise ValueError('Measured RAW/radian history mismatch')
+    return q.tolist()
 
 
-def align_measured(samples, timestamp, max_skew_ns=100_000_000, mapper=None, motor_specs=None):
+def align_measured(samples, timestamp, max_skew_ns=100_000_000, mapper=None):
     """Interpolate measured arm values; gripper is held from the last sample."""
     if not samples:
         raise ValueError('Measured joint history missing')
     times = np.asarray([s['timestamp_ns'] for s in samples], dtype=np.int64)
     if np.any(np.diff(times) <= 0):
         raise ValueError('Measured timestamps must increase')
-    positions = np.asarray([_sample_angles(sample, mapper, motor_specs) for sample in samples])
+    positions = np.asarray([_sample_angles(sample, mapper) for sample in samples])
     right = int(np.searchsorted(times, timestamp))
     if right < len(times) and times[right] == timestamp:
         return positions[right].tolist()
@@ -339,19 +309,14 @@ def prepare_snapshot(state, images, profile, now_ns=None):
     if not state.get('sim_joint_mapping'):
         raise ValueError('Snapshot requires explicit joint mapping metadata')
     mapper = mapper_from_metadata(state['sim_joint_mapping'])
-    convert = mapper.calibrated_to_urdf
     observation_only = state.get('precision_observation_only') is True
     if observation_only:
         if state.get('sent_target') is not None: raise ValueError('Passive capture must not contain a motor command')
     raw=(state.get('precision_raw_feedback') or {}).get('follower')
-    motor_specs=state.get('hardware',{}).get('follower',{}).get('motor_specs')
-    if 'physical_q_measured' in state:
-        q = dict(zip(JOINTS, _sample_angles(dict(q_measured=state['physical_q_measured'], raw=raw), mapper, motor_specs)))
-    else:
-        q = observed_positions(mapper,state['physical_follower_measured_joint_state'],raw=raw,motor_specs=motor_specs)
+    q = dict(zip(JOINTS, _sample_angles(dict(q_measured=state.get('physical_q_measured'), raw=raw), mapper)))
     samples = state.get('measured_samples', [])
     for sample in samples:
-        sample['q_measured'] = _sample_angles(sample, mapper, motor_specs)
+        sample['q_measured'] = _sample_angles(sample, mapper)
     feedback_time = state['timestamps']['follower']['end']['monotonic_ns']
     if not samples or samples[-1]['timestamp_ns'] != feedback_time:
         raise ValueError('Latest measured feedback missing from history')
@@ -399,12 +364,11 @@ def prepare_snapshot(state, images, profile, now_ns=None):
                          'q_measured': align_measured(samples, t),
                          'joint_skew_ns': t - feedback_time, 'eligible': covered,
                          'timestamp_kind': 'host_read_interval_not_exposure'})
-    # Read the recorded applied q of historical snapshots, without generating
-    # that retired controller's metadata in new snapshots.
-    command = (state.get('joint_control',{}).get('applied_joint_rad') or convert(state['sent_target'])) if state.get('sent_target') is not None else None
+    command = None
+    if state.get('sent_target') is not None:
+        command = measured_vector(state.get('joint_control', {}).get('applied_joint_rad')).tolist()
     measured = {'timestamp_ns': feedback_time, 'q_measured': [q[n] for n in JOINTS],
-                **({'q_native':state['physical_follower_measured_joint_state']} if 'physical_follower_measured_joint_state' in state else {}),
-                'q_command': [command[n] for n in JOINTS] if command else None,
+                'q_command': command,
                 'command_timestamp_ns': state['timestamps']['send']['end']['monotonic_ns'] if command else None,
                 'captured_host_ns': now_ns,
                 'measured_samples': samples, 'timestamps': state['timestamps'], 'real_stability': stability,
@@ -427,10 +391,7 @@ def snapshot_state(device, history, packets, stability):
     last = history[-1]
     samples = []
     for row in history:
-        q = row.get('q_measured')
-        if q is None:
-            # Builder can also freeze a pre-migration native/raw history.
-            q = _sample_angles(row, device.precision_mapper, device.motor_specs)
+        q = row['q_measured']
         samples.append(dict(timestamp_ns=row['timestamp_ns'], raw=row['raw'], q_measured=q))
     return dict(captured_host_ns=time.monotonic_ns(),joint_names=list(JOINTS),sim_joint_mapping=device.precision_mapper.metadata(),precision_observation_only=True,sent_target=None,
         physical_q_measured=samples[-1]['q_measured'],precision_raw_feedback={'follower':last['raw']},
@@ -446,7 +407,7 @@ def freeze_capture(session,command,sequences):
         raise ValueError('Capture request timestamp is invalid or older than the retained request window')
     boundary = getattr(getattr(session, 'teleoperation', None), 'alignment_end_ns', 0)
     if getattr(session, 'state', None) == 'ALIGNING' or requested <= boundary:
-        raise ValueError('이동 및 대기 구간은 캡처할 수 없습니다')
+        raise ValueError('저속 이동 및 전환 구간은 캡처할 수 없습니다')
     if policy not in('observation','calibration'):raise ValueError('Unknown capture policy')
     session.read_observation()
     history=[r for r in session.history if boundary < r['timestamp_ns'] <= requested]

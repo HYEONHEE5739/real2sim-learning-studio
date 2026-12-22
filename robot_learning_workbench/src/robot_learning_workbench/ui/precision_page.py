@@ -12,7 +12,6 @@ from PyQt6.QtWidgets import (QCheckBox, QComboBox, QFileDialog, QGridLayout, QHB
 from scene_contract.so101 import JOINTS, joint_specs
 
 from .jobs import BackendJob
-from .paths import save_session_recipe
 from .session_client import SessionClient
 
 
@@ -145,7 +144,7 @@ class PrecisionPage(QWidget):
 
         top = QHBoxLayout()
         page.addLayout(top)
-        title = QLabel('관절 영점 · 범위 보정')
+        title = QLabel('하드웨어 캘리브레이션')
         title.setObjectName('dashboardTitle')
         top.addWidget(title)
         self.axis_version = QLabel()
@@ -349,7 +348,7 @@ class PrecisionPage(QWidget):
                 record = read_set(path)
                 if record:
                     self.axis_version.setText(f"기준 {record['set_id']} · {record['revision']} · " +
-                        ('Sim / Real 오차 보정 승인됨' if record['effective'] else '오차 보정 미적용'))
+                        ('Real/Sim 보정 캘리브레이션 승인됨' if record['effective'] else '오차 보정 미적용'))
                     role = record['roles'].get(self.role.currentData())
                     if role:
                         self.baseline = {n:baseline_row(joint) for n,joint in role['profile']['joints'].items()}
@@ -516,7 +515,7 @@ class PrecisionPage(QWidget):
                     QMessageBox.StandardButton.Yes|QMessageBox.StandardButton.Cancel,
                     QMessageBox.StandardButton.Cancel)!=QMessageBox.StandardButton.Yes:
                 return
-            target = save_session_recipe(self.workspace/'calibration','fresh',recipe)
+            target = self.client.session_recipe(self.workspace/'calibration','fresh',recipe)
             self.show_urdf_limits(Path(inputs['robot_model']))
             self.failure = ''
             self.consumed.clear()

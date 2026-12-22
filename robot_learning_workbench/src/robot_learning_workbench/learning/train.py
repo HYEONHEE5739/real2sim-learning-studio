@@ -436,6 +436,19 @@ def metrics_from_entries(entries, *, log_freq=None, initial_step=0) -> list[dict
 def read_training_metrics(output: Path, *, text: str | None = None, entries=None) -> list[dict]:
     if entries is None:
         if text is None:
+            # The final result already contains the exact (including resumed)
+            # step numbers. The worker log and its frozen inputs are temporary.
+            result = output / 'training-result.json'
+            if result.is_file():
+                report = read_json(result)
+                rows = report.get('metrics') if isinstance(report, dict) else None
+                if not isinstance(rows, list):
+                    return []
+                return [row for row in rows if isinstance(row, dict)
+                        and type(row.get('step')) is int and row['step'] >= 0
+                        and type(row.get('loss')) in (float, int) and math.isfinite(row['loss'])]
+            if (output / 'execution.log').is_file():
+                return []  # No published metrics. Never borrow a previous job's curve.
             log = output_auxiliary_path(output, '.official.log')
             text = log.read_text(errors='replace')
         entries = loss_log_entries(text)

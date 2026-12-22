@@ -26,7 +26,8 @@ from .workspace_inputs import (
     _initial_photo_state, _setup, _usable_initial_images, _workspace_files,
     bind_device_joint_calibration, freeze_inputs, initial_capture_availability,
 )
-from .workspace_fingerprints import VALIDATION_CONTRACT_VERSION, accepts_validation_receipt, validation_identity
+
+VALIDATION_CONTRACT_VERSION = 'workspace-validation/2'
 
 
 def trial_result(workspace, submission, label, *, physics_steps=0, phone_views=()):
@@ -176,6 +177,10 @@ def _execute_session(candidate, work, attempt, deadline, *, continuation=False, 
             )
         else:
             objective = 'Continue the saved Scene Prepare experiment with its frozen inputs. '
+        if not context['refit']:
+            objective += ('Use only the measured hardware joint coordinates for Scene Prepare. '
+                          'Do not fit, import or submit image-based joint offsets, scales or sag. '
+                          'Report residual errors for the separate recording refinement. ')
         if context.get('inherited_alignment_locks'):
             objective += (
                 'Start at Stage 3. The source Robot Base, Side and FK-mounted Wrist transforms and optics '
@@ -384,7 +389,6 @@ class _WorkspaceRun:
         self.previous = read(self.state_path) if self.state_path.is_file() else {}
         self.config = dict(config)
         self.recover_from_files = self.config.pop('_recover_codex_from_files', False)
-        self.validator = validation_identity()
         self.validated_receipt = self.session / 'validated.json'
         self.draft_receipt = self.session / 'draft.json'
         self.recovering_submission = False
@@ -437,8 +441,8 @@ class _WorkspaceRun:
             context['inherited_alignment_locks'] = True
         else:
             reconstruction.pop('alignment_locks', None)
-            if issue := bind_device_joint_calibration(project, seed):
-                context['device_joint_calibration_issue'] = issue
+            if not refit_only:
+                bind_device_joint_calibration(project, seed)
         profiled = bool(reconstruction.get('device_joint_calibration', {}).get('side_camera')
                         and seed.get('robot_model'))
         if refit_only and relock and not profiled:
@@ -495,8 +499,8 @@ class _WorkspaceRun:
             report['needs'] = list(dict.fromkeys([*checkpoint['needs'], *read(report_path).get('needs', [])]))
         if validated_receipt.is_file():
             saved = read(validated_receipt)
-            if not accepts_validation_receipt(saved):
-                raise ValueError('Validation code changed; the saved Scene remains available for review in a new Candidate')
+            if saved.get('validation_contract_version') != VALIDATION_CONTRACT_VERSION:
+                raise ValueError('Validation contract changed. Start a new Candidate to validate this Scene.')
             if receipt_transition(current, checkpoint, saved, previous['seed_signature']) == 'replay':
                 sealed = local_path(project.root, saved['scene'])
                 if sha(sealed) != saved['scene_sha256']:
@@ -994,7 +998,7 @@ class _WorkspaceRun:
         _publish_scene_receipt(owner, validated_receipt, {
             'scene': staged.relative_to(project.root).as_posix(), 'scene_sha256': sha(staged),
             'signature': project.signature(draft), 'report': report,
-            'validator': self.validator, 'validation_contract_version': VALIDATION_CONTRACT_VERSION,
+            'validation_contract_version': VALIDATION_CONTRACT_VERSION,
         }, draft)
         record(owner, '03_first_scene', 'COMPLETE', images=images, files=[root / 'metrics.json'],
                summary='Native comparisons of the validated Agent Scene')
@@ -1055,11 +1059,10 @@ class _WorkspaceRun:
                     if (manifest['signature'] != receipt['signature']
                             or sha(best / 'scene.yaml') != manifest['scene_sha256']):
                         raise ValueError('Retained checkpoint diverged from the validated Scene')
-                    if manifest.get('schema'):
-                        if manifest.get('comparison'):
-                            evidence_member(owner.root, manifest['comparison'])
-                        for name in manifest['files']:
-                            checkpoint_member(owner.root, best, manifest, name)
+                    if manifest.get('comparison'):
+                        evidence_member(owner.root, manifest['comparison'])
+                    for name in manifest['files']:
+                        checkpoint_member(owner.root, manifest, name)
                 else:
                     best = retain_fitting(owner, None, report)
                     if best:

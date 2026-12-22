@@ -24,13 +24,6 @@ def scene_project_record(path):
     return record if record.get('schema') == 'real2sim.project/1' else {}
 
 
-def make_refit_inputs(project_path, scene, choices, parent, *, catalog_job):
-    from real2sim_builder.project import Project
-    from real2sim_builder.ui_refit_inputs import RefitInputs
-
-    return RefitInputs(Project(project_path, read_only=True), scene, choices, parent, catalog_job=catalog_job)
-
-
 def reconstruction_dialog(project_path, python, parent, **options):
     from real2sim_builder.ui_reconstruction import ReconstructionDialog
 

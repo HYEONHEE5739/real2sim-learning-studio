@@ -262,12 +262,12 @@ def _target_region(doc, recipe, region, grid, feedback, output, candidate, scene
 
 def save_target_drafts(source, scene, template, *, object_id, frame, bounds_m, bins,
                        destination, task_modules, expected_identity, expected_label_version,
-                       cell=None, radius_m=None, regions=None, preview=False, expected_plan=None,
+                       regions, preview=False, expected_plan=None,
                        expected_starts_sha256=None, output_root=None):
     """Preflight the entire batch, then publish each verified draft exclusively, never auto-start."""
     from tempfile import TemporaryDirectory
     import yaml
-    from ..recipe import read_recipe, verify_prepared_inputs
+    from ..recipe import output_conflict, read_recipe, verify_prepared_inputs
     from .curation import _parent
     from .io_primitives import write_atomic_bytes
     from .native import evaluation_sources, file_sha256
@@ -280,11 +280,11 @@ def save_target_drafts(source, scene, template, *, object_id, frame, bounds_m, b
         original = catalog
         while original.kind == 'curated':
             original = _parent(original)
-        origins, partial = evaluation_sources(original)
+        origins = evaluation_sources(original)
         starts = read_eval_starts(catalog, scene, object_id=object_id, frame=frame)
     if expected_starts_sha256 and expected_starts_sha256 != starts['starts_sha256']:
         raise ValueError('평가 시작 위치나 판정이 변경되었습니다. 격자를 다시 읽으세요.')
-    feedback = dict(evaluations=origins, partial=partial, label_version=expected_label_version,
+    feedback = dict(evaluations=origins, partial=False, label_version=expected_label_version,
                     object_id=object_id, frame=frame)
     grid = outcome_grid(starts['rows'], bounds_m=bounds_m, bins=bins)
     doc = read_recipe(template, expected_stage='datagen')
@@ -296,9 +296,6 @@ def save_target_drafts(source, scene, template, *, object_id, frame, bounds_m, b
         raise ValueError('템플릿의 물체와 배치 좌표계를 선택하세요.')
     destination = Path(destination).absolute()
     output_root = (Path(output_root) if output_root else destination.parent / (destination.stem + '-runs')).resolve()
-    legacy = regions is None
-    if legacy:
-        regions = [dict(cell=cell, radius_m=radius_m)]
     if not regions or len({tuple(r['cell']) for r in regions}) != len(regions):
         raise ValueError('서로 다른 실패 칸을 하나 이상 선택하세요.')
     annotation = load_catalog(recipe['inputs']['dataset'])
@@ -311,23 +308,22 @@ def save_target_drafts(source, scene, template, *, object_id, frame, bounds_m, b
         raise ValueError('원본 밖에 초안과 생성 결과를 저장하세요.')
     rows, writes = [], []
     with TemporaryDirectory(prefix='target-datagen-') as tmp:
-        for i, region in enumerate(regions, 1):
+        for region in regions:
             y, x = region['cell']
             path = destination if len(regions) == 1 else destination.with_name(f'{destination.stem}-y{y}-x{x}.yaml')
-            output = output_root / (f'failure-region-{i:03d}' if legacy else path.stem)
+            output = output_root / path.stem
             row = dict(cell=[y, x], radius_m=region['radius_m'], path=str(path), output=str(output))
             rows.append(row)
             try:
-                if path.exists() or path.is_symlink() or output.exists() or output.is_symlink():
-                    raise ValueError('초안 또는 출력 폴더가 이미 존재합니다.')
+                for target in (path, output):
+                    if target.exists() or target.is_symlink():
+                        raise ValueError(output_conflict(target))
                 details, payload, prepared = _target_region(
                     doc, recipe, region, grid, feedback, output, Path(tmp) / path.name,
                     starts['scene_identity'], task_modules)
                 row.update(details)
                 writes.append((path, payload, prepared, row))
             except (OSError, KeyError, TypeError, ValueError) as exc:
-                if legacy:
-                    raise
                 row['error'] = str(exc)
     plan = dict(regions=rows, template_sha256=doc.sha256, starts_sha256=starts['starts_sha256'],
                 feedback=feedback, ready=len(rows) == len(writes))
@@ -337,24 +333,23 @@ def save_target_drafts(source, scene, template, *, object_id, frame, bounds_m, b
         for row in rows:
             row.update(saved=False)
         return plan
-    if not legacy and (not expected_plan or digest(plan) != digest(expected_plan)):
+    if not expected_plan or digest(plan) != digest(expected_plan):
         raise ValueError('격자·입력·템플릿 또는 생성 계획이 변경되었습니다. 저장하지 않았습니다. 다시 확인하세요.')
     with locked_evaluation(source, **lock):
         if file_sha256(Path(template)) != doc.sha256:
             raise ValueError('Datagen 템플릿이 변경되었습니다. 다시 확인하세요.')
         for path, _, prepared, _ in writes:
             verify_prepared_inputs(prepared)
-            if path.exists() or path.is_symlink() or prepared.output_path.exists() or prepared.output_path.is_symlink():
-                raise ValueError(f'초안 또는 출력 경로 충돌 · {path} · 저장하지 않았습니다.')
+            for target in (path, prepared.output_path):
+                if target.exists() or target.is_symlink():
+                    raise ValueError(output_conflict(target))
         for path, payload, _, row in writes:
             try:
                 write_atomic_bytes(path, payload, exclusive=True)
                 row['saved'] = True
             except OSError as exc:
-                if legacy:
-                    raise
                 row.update(saved=False, error=str(exc))
-    return rows[0] if legacy else plan
+    return plan
 
 
 def main():

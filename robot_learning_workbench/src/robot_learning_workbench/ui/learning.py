@@ -37,8 +37,18 @@ class LossChart(QWidget):
         from ..learning.train import loss_log_entries, read_training_metrics
         from ..run import output_auxiliary_path
 
-        log = output_auxiliary_path(self.output, '.official.log')
         try:
+            result = self.output / 'training-result.json'
+            summary = result if result.is_file() else self.output / 'execution.log'
+            if summary.is_file():
+                stat = summary.stat()
+                revision = ('result', stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns)
+                if revision != self.log_revision:
+                    self.points = read_training_metrics(self.output)
+                    self.log_revision = revision
+                    self.update()
+                return
+            log = output_auxiliary_path(self.output, '.official.log')
             with log.open('rb') as stream:
                 stat = os.fstat(stream.fileno())
                 revision = (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns)
@@ -68,7 +78,7 @@ class LossChart(QWidget):
                     entries = entries + loss_log_entries(self.pending.decode(errors='replace'))
                 self.points = read_training_metrics(self.output, entries=entries)
                 self.log_revision = revision
-        except OSError:
+        except (OSError, ValueError):
             self.points = []
             self.reset_log()
             self.next_refresh = now + .5

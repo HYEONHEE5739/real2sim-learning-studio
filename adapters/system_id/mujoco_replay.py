@@ -181,7 +181,7 @@ def load_rig(project, revision, device_configuration):
     profile = load_profile(precision, expected_sha256=precision_sha, role='follower')
     observer_id, observer = follower_observation(package, profile)
     command_id, command = follower_command(package, observer)
-    selection = pipeline_profile(package, device_configuration, configuration=device_configuration)
+    selection = pipeline_profile(package, configuration=device_configuration)
     if selection is None:
         raise ValueError('System ID requires a Scene or device P2 profile')
     profile_path, _, expected = selection

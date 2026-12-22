@@ -202,13 +202,23 @@ def extract_videos(project,paths=None,*,skip_near_duplicates=False):
         project.invalidate()
 
 
-def asset_importer(project, scene):
+def asset_importer(project, scene, *, copied=None):
+    """Link Scene visuals to the same dependency paths as their model."""
+    from .export import copy_native_asset
     project.require_writable()
+    inputs = project.root / 'input'
+    copied = {} if copied is None else copied
 
     def import_asset(path):
-        relative = copy_input(project, path, 'assets')
-        key = 'asset_' + sha(project.root / relative)[:16]
-        scene['assets'][key] = {'path': relative, 'sha256': sha(project.root / relative), 'source': str(Path(path).resolve())}
+        source = Path(path).resolve()
+        if source not in copied and source.is_relative_to(inputs):
+            # A sealed capture or an already imported Rig owns this geometry.
+            copied[source] = source
+        snapshot = copy_native_asset(source, inputs, copied=copied)
+        digest = sha(snapshot)
+        key = 'asset_' + digest[:16]
+        scene['assets'][key] = {'path': snapshot.relative_to(project.root).as_posix(),
+                                'sha256': digest, 'source': str(source)}
         return key
     return import_asset
 
@@ -390,18 +400,22 @@ def import_robot(project, urdf, joints=None, base=None, recorded_links=None):
     from real2sim_builder.calibration.geometry import reference_geometry, reference_model
     scene = project.scene if (project.root / 'working/current_scene.yaml').exists() else empty(project.info['name'])
     scene['frames']['robot_base'] = {'parent': 'world', 'transform': value(base if base is not None else np.eye(4).tolist(), 'measured' if base is not None else 'estimated')}
-    if Path(urdf).suffix.lower() == '.urdf':
-        objects, poses = reference_geometry(urdf, joints or {}, asset_importer(project, scene), recorded_links=recorded_links)
-    else:
-        objects, poses = reference_model(urdf, joints or {}, asset_importer(project, scene), project.root / 'scratch/reference_model')
     from .export import copy_native_asset
-    model=copy_native_asset(Path(urdf).resolve(),project.root/'input/robot')
+    copied = {}
+    model = copy_native_asset(urdf, project.root/'input', copied=copied)
+    importer = asset_importer(project, scene, copied=copied)
+    if model.suffix.lower() == '.urdf':
+        objects, poses = reference_geometry(urdf, joints or {}, importer, recorded_links=recorded_links)
+    else:
+        from tempfile import TemporaryDirectory
+        with TemporaryDirectory() as scratch:
+            objects, poses = reference_model(urdf, joints or {}, importer, scratch)
     import xml.etree.ElementTree as ET
     xml=ET.parse(model).getroot()
     names=[j.get('name')for j in xml.findall('joint')if j.get('type')!='fixed']if model.suffix.lower()=='.urdf'else list(joints or {})
     previous=scene.get('robot_model',{})
     scene['robot_model']={'format':'urdf'if model.suffix.lower()=='.urdf'else'mjcf','path':model.relative_to(project.root).as_posix(),'model_sha256':sha(model),'joint_names':names,'mapping_verified':False}
-    if previous.get('model_sha256')==sha(model):scene['robot_model'].update({k:v for k,v in previous.items()if k not in('path','simulation_joint_offsets_rad')})
+    if previous.get('model_sha256')==scene['robot_model']['model_sha256']:scene['robot_model'].update({k:v for k,v in previous.items()if k not in('path','simulation_joint_offsets_rad')})
     scene['objects'] = [o for o in scene['objects'] if o['role'] != 'reference_robot'] + objects
     for name, t in poses.items():
         scene['frames']['robot_link_' + name] = {'parent': 'robot_base', 'transform': value(t.tolist(), 'derived')}
@@ -502,14 +516,8 @@ def create_robot_rig(source_urdf, assembly_manifest_path, destination, *, mount_
 
 
 def resolve_robot_rig_manifest(project, path, expected_sha=None):
-    """Resolve a pinned historical selection at its exact archived location."""
+    """Verify only the explicitly selected Rig."""
     manifest = (project.root / path).resolve()
-    rigs = project.workspace / 'robot_rigs'
-    if expected_sha and not manifest.exists() and manifest.is_relative_to(rigs):
-        archive = rigs / '_archive_rigs'
-        archived = (archive / manifest.relative_to(rigs)).resolve()
-        if archived.is_relative_to(archive) and archived.is_file():
-            manifest = archived
     if expected_sha and sha(manifest) != expected_sha:
         raise ValueError('Selected Robot Rig manifest changed')
     return manifest
@@ -565,18 +573,13 @@ def import_robot_rig(candidate,path,*,joints=None):
         if scene.get('robot_rig',{}).get('rig_sha256')!=sha(rig['path']):raise ValueError('Existing Robot Rig identity differs')
         return {'status':'REUSED','physical_verified':False,'rig':scene['robot_rig']}
     candidate.project.checkpoint();candidate.require_open()
-    source=Path(rig['path']).parent/rig['model']['path'];model=copy_native_asset(source,candidate.project.root/'input/robot')
+    source = Path(rig['path']).parent / rig['model']['path']
+    inputs = candidate.project.root / 'input'
+    imported = {}
+    model = copy_native_asset(source, inputs, copied=imported)
     states=dict.fromkeys(rig['joint_names'],0.)if joints is None else joints
     scene['frames']['robot_base']={'parent':'world','transform':value(np.eye(4).tolist(),'estimated',['Unregistered Robot Base gauge; not calibrated World pose'])}
-    imported={}
-    def import_native_mesh(path):
-        # A Rig's OBJ may reference MTL/PNG files. Snapshot its native closure
-        # through the existing exporter instead of copying one bare mesh file.
-        snapshot=copy_native_asset(path,candidate.project.root/'input/assets',copied=imported)
-        digest=sha(snapshot);key='asset_'+digest[:16]
-        scene['assets'][key]={'path':snapshot.relative_to(candidate.project.root).as_posix(),
-            'sha256':digest,'source':str(Path(path).resolve())}
-        return key
+    import_native_mesh = asset_importer(candidate.project, scene, copied=imported)
     padded = shared_fingertip_model(rig['path'])
     objects,poses=reference_geometry(padded or model,states,import_native_mesh,nominal_sha=sha(model))
     assembly=Path(rig['path']).parent/rig['assembly']['manifest']
@@ -663,16 +666,11 @@ def import_reference(project, workspace, capture):
 
 
 def scene_memo(project):
-    """Current literal prompt, with one read-only fallback for legacy Projects."""
+    """The single editable Scene prompt. Candidate inputs keep their own snapshot."""
     import hashlib
     path=project.root/'input/scene_memo.txt';relative='input/scene_memo.txt'
-    if not path.exists():
-        evidence=project.read_evidence(resolve=False)
-        selected=evidence.get('current_brief')or next(iter(reversed(evidence.get('briefs',[]))),None)
-        if selected is None:return {'path':None,'text':'','sha256':hashlib.sha256(b'').hexdigest(),'saved':False}
-        relative=selected['path'];path=local_path(project.root,relative)
-        if not path.is_relative_to(project.root/'input')or not path.is_file()or sha(path)!=selected['sha256']:
-            raise ValueError('Legacy Scene memo missing or changed')
+    if not path.exists() and not path.is_symlink():
+        return {'path':None,'text':'','sha256':hashlib.sha256(b'').hexdigest(),'saved':False}
     if path.is_symlink():raise ValueError('Scene memo symlink is forbidden')
     data=path.read_bytes()
     return {'path':relative,'text':data.decode('utf-8'),'sha256':hashlib.sha256(data).hexdigest(),'saved':True}

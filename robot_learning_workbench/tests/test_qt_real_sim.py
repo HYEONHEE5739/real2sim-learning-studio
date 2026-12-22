@@ -175,7 +175,7 @@ import sys
 from PyQt6.QtWidgets import QApplication
 from robot_learning_workbench.ui.app import Window
 app=QApplication([]);root=Path(sys.argv[1]);w=Window('/no/worker',root/'modules',root/'workspace')
-for name in ('capture','real_sim'):
+for name in ('capture',):
  page=w.sessions[name];page.client.running=True;page.client.timer.stop();page.client.send=lambda *a,**k:None
  page.update_progress({'session_state':'CAPTURING','capture_pending':True,'capture_phase':'finish','capture_elapsed_s':1.25,'teleop_active':True})
  assert '등록' in page.capture_hint.text() and '1.2' in page.capture_hint.text(),page.capture_hint.text()
@@ -255,7 +255,7 @@ p.close()
 ''', tmp_path)
 
 
-def test_real_sim_has_scene_engine_and_combined_teleop_capture_stop_without_authoring(tmp_path):
+def test_real_sim_has_scene_engine_and_combined_teleop_record_stop_without_authoring(tmp_path):
     qt('''
 from pathlib import Path
 import sys
@@ -264,7 +264,8 @@ from robot_learning_workbench.ui.app import Window
 app=QApplication([]);root=Path(sys.argv[1]);w=Window('/no/worker',root/'modules',root/'workspace');w.tabs.setCurrentIndex(1);w.show();app.processEvents();p=w.sessions['real_sim']
 assert set(p.previews)=={'side','wrist','sim_side','sim_wrist'}
 assert p.engine.count()==2 and p.scene_combo.isVisible()
-assert p.connect_button.text()=='Real/Sim 연결 · Teleop'and p.capture_button.text()=='캡처'and p.stop_button.text()=='중단'
+assert p.connect_button.text()=='Real/Sim 연결 · Teleop'and p.record.text()=='녹화 시작' and '연결 해제' in p.stop_button.text()
+assert not hasattr(p, 'snapshot_table') and not hasattr(p, 'capture_button') and not hasattr(p,'history_toggle')
 assert not hasattr(p,'candidate_combo')and not hasattr(p,'materials')and not hasattr(p,'settings')and not hasattr(p,'start_teleop_button')
 texts=[b.text()for b in p.findChildren(QPushButton)]
 assert not any('Teleoperation'in text or 'Input Data'in text or 'Scene 자료'in text for text in texts)
@@ -272,62 +273,101 @@ assert not any(m in sys.modules for m in('torch','lerobot','isaaclab','mujoco','
 w.close();app.processEvents()
 ''',tmp_path)
 
-def test_capture_and_refit_popup_opens_with_zero_rows_and_passes_request(tmp_path):
-    qt('''
+def test_real_sim_offline_preview_requires_explicit_decision_and_refreshes_revision(tmp_path):
+    qt("""
 from pathlib import Path
 import sys
-from PyQt6.QtWidgets import QApplication,QPushButton
+from hashlib import sha256
+from unittest.mock import patch
+from PyQt6.QtCore import QTimer
+from PyQt6.QtWidgets import QApplication,QFileDialog,QPushButton,QComboBox
+from PyQt6.QtGui import QPixmap,QColor
 from robot_learning_workbench.ui.real_sim_page import RealSimPage
-from robot_learning_workbench.ui.jobs import BackendJob
-from real2sim_builder import ui_reconstruction
-from real2sim_builder.refit_catalog import capture_catalog
-from real2sim_builder.project import Project
-from scene_contract import package
-from scene_contract.package import SceneIdentity
-from types import SimpleNamespace
+from robot_learning_workbench.ui.operations import read_only_operation
 
-app=QApplication([]);root=Path(sys.argv[1])
-project=Project.create(root/'scenes','Demo scene')
-RealSimPage.refresh_scenes=lambda self,force=False:None
-package.load_scene=lambda path: SimpleNamespace(identity=SceneIdentity(project.info['id'],'auto_003','a'*64))
-requests=[]
-BackendJob.start=lambda self,operation,**kwargs:requests.append((operation,kwargs))
-page=RealSimPage('/no/worker',[],root);page.stop_timers()
-row={'project':str(project.root),'revision':'auto_003','scene':str(project.root/'exports/source/scene.json'),'engines':['mujoco']}
-page.scene_combo.blockSignals(True);page.scene_combo.addItem('selected',row);page.scene_combo.blockSignals(False)
-seen=[]
-disposed=[]
-class Dialog:
- def __init__(self,*args,**kw):seen.append((args,kw))
- def exec(self):pass
- def deleteLater(self):disposed.append(True)
-ui_reconstruction.ReconstructionDialog=Dialog
+app=QApplication([])
+root=Path(sys.argv[1])
+page=RealSimPage('/no/worker',[],root)
+page.stop_timers()
+calls=[]
+page.job.start=lambda operation,**kwargs:calls.append((operation,kwargs))
+(root/'project.yaml').write_text('{}')
+def scene(revision):
+    path=root/'exports'/revision/'scene.json'
+    path.parent.mkdir(parents=True)
+    path.write_text('{}')
+    return dict(name='Example',project=str(root),project_id='unit',revision=revision,
+                scene=str(path),engines=['mujoco'])
+initial,final=scene('initial'),scene('refined')
+folder=root/'recordings'/'take-1'
+folder.mkdir(parents=True)
+sheet=folder/'preview.png'
+pix=QPixmap(240,144);pix.fill(QColor('green'));assert pix.save(str(sheet))
+review=dict(attempt='abc',report_sha256='2'*64,sheet_sha256=sha256(sheet.read_bytes()).hexdigest())
+preview=dict(review,sheet=str(sheet),models=['vision-a','vision-b'])
+page.loaded(dict(ok=True,result=dict(scenes=[initial])))
+page.p2_selection.setCurrentIndex(1)
 page.buttons()
-assert page.session_layout.actions.count()==3
-assert page.history_toggle.text()=='촬영 · 정밀 정합 (0)' and page.history_toggle.isEnabled()
-page.history_toggle.click();app.processEvents()
-popup=page.session_layout.history_dialog
-assert popup.isVisible() and popup.windowTitle()=='촬영 · 정밀 정합'
-assert page.snapshot_table.rowCount()==0 and page.snapshot_table.horizontalHeaderItem(8).text()=='정합 사용'
-assert page.refit_inputs.advanced.isHidden()
-assert requests==[('refit_captures',dict(project=str(project.root),source=row['scene'],sessions=[]))]
-assert page.refit_inputs.loading and not page.refit_button.isEnabled()
-page.refit_button.click()
-assert not seen
-page.refit_inputs.job.finished.emit(dict(ok=True,result=capture_catalog(**requests[0][1])))
-assert not page.refit_inputs.loading and page.refit_button.isEnabled()
-assert page.refit_inputs.identity['revision']==row['revision']
-page.refit_inputs.memo.setPlainText('컵 위치 조정')
-page.refit_inputs.relock.setChecked(True)
-page.refit_button.click()
-assert seen[0][0][2] is popup
-assert disposed==[True]
-assert seen[0][1]=={'refit':True,'source_scene':row['scene'],'engine':'mujoco',
-                    'refit_request':{'scene_state_id':None,'refit_capture_ids':[],
-                    'validation_capture_ids':[],'independent_capture_ids':[],
-                    'relock_cameras':True,'refit_memo':'컵 위치 조정'}}
-page.close();app.processEvents()
-''',tmp_path)
+assert not page.refit_button.isEnabled()
+with patch.object(QFileDialog,'getExistingDirectory',return_value=str(folder)):
+    page.choose_folder.click()
+args=dict(project=str(root),scene=initial['scene'],recording=str(folder))
+seen=[]
+def select(label):
+    dialog=app.activeModalWidget()
+    models=dialog.findChild(QComboBox)
+    models.setCurrentIndex(1)
+    buttons={b.text(): b for b in dialog.findChildren(QPushButton)}
+    seen.append((buttons['취소'].isDefault(),buttons['비교 이미지 1장 전송 후 정밀 정합'].isEnabled()))
+    buttons[label].click()
+
+for choice in ('취소','로컬 정합만 진행','비교 이미지 1장 전송 후 정밀 정합'):
+    calls.clear()
+    page.refit_button.click()
+    assert calls==[('session_refine_preview',args)] and not page.refit_button.isEnabled()
+    QTimer.singleShot(0,lambda:select(choice))
+    page.job.finished.emit(dict(ok=True,result=dict(preview,models=[] if choice=='로컬 정합만 진행' else preview['models'])))
+    if choice=='취소':
+        assert len(calls)==1 and not page.refining and not sheet.exists()
+        assert pix.save(str(sheet))
+        continue
+    model=None if choice=='로컬 정합만 진행' else 'vision-b'
+    assert calls[-1]==('session_refine_scene',dict(args,model=model,**review))
+    assert not read_only_operation(*calls[-1])
+    if model is None:
+        page.job.finished.emit(dict(ok=True,result=dict(status='NEEDS_POSES',reason='서로 다른 자세 부족')))
+        assert page.scene_combo.currentData()==initial and '자세 부족' in page.operation_message.text()
+    else:
+        page.job.finished.emit(dict(ok=True,result=dict(status='PUBLISHED',scene=final['scene'])))
+        assert calls[-1][0]=='session_execution_scenes'
+        page.job.finished.emit(dict(ok=True,result=dict(scenes=[initial,final])))
+        assert page.scene_combo.currentData()==final and page.p2_selection.currentData() is None
+        assert not page.client.active() and not page.refit_button.isEnabled()
+assert seen==[(True,True),(True,False),(True,True)]
+page.close()
+""",tmp_path)
+
+
+def test_real_sim_rejects_preview_changed_before_display(tmp_path):
+    qt("""
+from pathlib import Path
+import sys
+from PyQt6.QtWidgets import QApplication
+from robot_learning_workbench.ui.real_sim_page import RealSimPage
+app=QApplication([])
+root=Path(sys.argv[1])
+page=RealSimPage('/no/worker',[],root)
+page.stop_timers()
+sheet=root/'changed.png'
+sheet.write_bytes(b'changed')
+calls=[]
+page.job.start=lambda operation,**kwargs:calls.append(operation)
+page.refining='session_refine_preview'
+page.loaded(dict(ok=True,result=dict(sheet=str(sheet),sheet_sha256='0'*64)))
+assert not calls and not page.refining and '비교 이미지' in page.operation_message.text()
+page.close()
+""",tmp_path)
+
 
 def test_stop_during_preparation_does_not_start_a_late_session(tmp_path):
     qt('''
@@ -378,7 +418,10 @@ def open_page():
                                    recipe.spec.stage, output)
         handle = run.start(request)
         started.append((path, output, handle))
-        page.client.handle = {'output_path': str(output)}
+        page.client.phase = 'start'
+        page.client.done(dict(ok=True, result=dict(run_id=handle.run_id, request_id=handle.request_id,
+                                                   run_dir=str(handle.run_dir), output_path=str(output))))
+        run._atomic(handle.run_dir/'prepared.json', {'stage': 'paired_session', 'saved_yaml': {'recipe': path.read_text()}})
 
     scene = Path(page.template['inputs']['scene'])
     scene.parent.mkdir(exist_ok=True)
@@ -400,20 +443,21 @@ with patch.object(run.subprocess, 'Popen', side_effect=spawn):
     first.connect_session()
     assert started, first.operation_message.text()
     recipe, output, handle = started[0]
-    run._status(handle.run_dir, 'cancelled', 'terminal')
-    first.ended('cancelled')
-    first.close()
-    assert not recipe.exists() and not output.exists()
     reservation, = output.parent.glob('.workbench-output-*.json')
-    old_record = reservation.read_bytes()
-    assert json.loads(old_record)['run_id'] == handle.run_id
+    assert json.loads(reservation.read_bytes())['run_id'] == handle.run_id
+    run._status(handle.run_dir, 'cancelled', 'terminal', worker_identity={'pid':123},
+                attempt_summary={'saved':False})
+    run._atomic(handle.run_dir/'process_exit.json', {'pid':123, 'exit_code':0})
+    first.client.poll()
+    first.close()
+    assert not any(path.exists() for path in (recipe, output, reservation, handle.run_dir))
 
     second = open_page()
     second.connect_session()
     assert len(started) == 2, second.operation_message.text()
     assert started[1][1] == output
     assert json.loads(reservation.read_bytes())['run_id'] == started[1][2].run_id != handle.run_id
-    assert run.read_status(handle.run_dir).status == 'cancelled'
+    assert not handle.run_dir.exists()
     second.close()
 ''',tmp_path)
 
@@ -451,14 +495,13 @@ p.close();app.processEvents()
 
 # Studio redesign
 
-def test_viewport_hud_keeps_full_rgb_and_realign_enters_existing_selector(tmp_path):
+def test_viewport_hud_keeps_full_rgb_and_realign_uses_recording(tmp_path):
     qt('''
 import sys
 from pathlib import Path
 from PyQt6.QtCore import Qt
 from PyQt6.QtGui import QColor,QPixmap,QPainter
 from PyQt6.QtWidgets import QApplication
-from real2sim_builder import ui_reconstruction
 from robot_learning_workbench.ui.real_sim_page import RealSimPage
 from robot_learning_workbench.ui.theme import apply_style
 app=QApplication([])
@@ -479,9 +522,8 @@ assert view.hud.y()==(view.height()-size.height())//2+4
 bottom=(view.height()+size.height())//2-3
 assert result.pixelColor(view.width()//2,bottom).green()>200
 assert page.session_layout.actions.count()==3
-page.history_toggle.click();app.processEvents()
-assert page.session_layout.history_dialog.isVisible()
-assert page.session_layout.history_dialog.windowTitle()=='촬영 · 정밀 정합'
+assert page.refit_button.isVisible() and page.choose_folder.isVisible()
+assert not page.refit_button.isEnabled()
 page.stop_timers();page.close()
 ''',tmp_path)
 
@@ -522,17 +564,19 @@ page.update_progress(dict(session_state='TELEOP_ACTIVE',joint_correction=dict(av
 assert not page.record.isEnabled()
 page.update_progress(dict(joint_correction=dict(available=False)))
 assert page.record.isEnabled() and not page.calibration.isEnabled()
-page.wrist.click()
+assert not hasattr(page,'wrist')
 page.record.click()
-assert sent==[('p2_start',{'wrist':True})]
-progress=dict(status='recording',count=54,seconds=14.5,dropped=2)
+assert sent==[('p2_start',{})]
+progress=dict(status='recording',count=54,seconds=34.5,dropped=2)
 page.update_progress(dict(p2=progress))
-assert '14.5' in page.record_info.text() and not page.capture_button.isEnabled()
+assert '34.5초' in page.record_info.text() and '남음' not in page.record_info.text()
+assert page.record.text()=='녹화 종료 · 저장' and not page.refit_button.isEnabled()
 page.record.click()
-assert sent[-1]==('p2_cancel',None) and len(sent)==2
+assert sent[-1]==('p2_stop',{}) and len(sent)==2
 page.update_progress(dict(p2=dict(progress,status='saving')))
 assert not page.record.isEnabled()
-page.update_progress(dict(p2=dict(progress,status='completed',folder=str(root))))
+page.update_progress(dict(p2=dict(progress,status='completed',folder=str(root),analysis_hint='분석 보류 · 검증 자세 2/3')))
+assert '저장 완료' in page.record_info.text() and '검증 자세 2/3' in page.record_info.text()
 page.copy_folder.click()
 assert QApplication.clipboard().text()==str(root) and page.record.isEnabled()
 assert page.last_progress['session_state']=='TELEOP_ACTIVE'
@@ -542,6 +586,13 @@ for width,height in [(1320,900),(1920,1080)]:
     app.processEvents()
     for button in (page.record,page.copy_folder,page.open_folder,page.stop_button):
         assert button.isVisible() and button.width()>=button.minimumSizeHint().width()
+assert not page.refit_button.isEnabled()
+page.record.click()
+page.update_progress(dict(p2=progress))
+page.discard.click()
+assert sent[-1]==('p2_cancel',{})
+page.update_progress(dict(p2=dict(progress,status='cancelled',folder=str(root))))
+assert not page.recording_folder and not page.refit_button.isEnabled()
 page.client.running=False
 page.stop_timers()
 page.close()
@@ -573,7 +624,7 @@ assert window.close()
 """,tmp_path)
 
 
-def test_real_sim_block_move_wait_follow_and_stop(tmp_path):
+def test_real_sim_block_single_start_auto_follow_and_stop(tmp_path):
     qt('''
 from pathlib import Path
 import sys
@@ -590,6 +641,7 @@ p.client.running=True
 sent=[]
 p.client.send=lambda kind,payload=None:sent.append((kind,payload))
 b=p.connect_button
+p.selected_correction={'calibration_set':dict(set_id='abcdefgh',revision='r07')}
 p.update_progress(dict(session_state='OBSERVING', teleoperation_available=True,teleop_active=False,
   teleop_offer=dict(action='blocked',reason='테이블 경로 미확인')))
 assert '테이블 경로 미확인' in p.capture_hint.text() and not b.isEnabled()
@@ -597,21 +649,20 @@ b.click()
 assert not sent
 for token in ('cancel','ok'):
  p.update_progress(dict(session_state='OBSERVING',teleop_offer=dict(action='move',request_id=token)))
- assert b.text()=='Leader 위치로 천천히 이동' and '관절 차이가 커서' in p.capture_hint.text()
+ assert b.text()=='Teleop 시작' and 'Follower가 Leader 자세로 천천히 이동한 뒤 자동으로 추종합니다' in p.capture_hint.text()
  b.click();b.click()
  assert sent[-1][0]=='teleop_start' and sent[-1][1]['request_id']==token
  p.update_progress(dict(session_state='ALIGNING',capture_request_allowed=False,teleop_offer=None))
- assert not p.capture_button.isEnabled() and b.text()=='이동 중 · 정지'
+ assert not p.record.isEnabled() and b.text()=='이동 중 · 정지'
  if token=='cancel':
   b.click()
   assert sent[-1]==('teleop_stop',None)
  else:
   p.update_progress(dict(session_state='ALIGNING',teleop_offer=dict(action='follow',request_id='ready')))
-  assert len(sent)==3 and not p.capture_button.isEnabled() and b.text()=='이동 완료 · Teleop 시작'
-  b.click();b.click()
-  assert len(sent)==4 and sent[-1][1]['request_id']=='ready'
+  assert len(sent)==3 and not p.record.isEnabled() and b.text()=='이동 중 · 정지'
   p.update_progress(dict(session_state='TELEOP_ACTIVE',teleop_active=True,capture_request_allowed=True,teleop_offer=None))
-  assert b.text()=='Teleop 활성' and p.capture_button.isEnabled()
+  assert b.text()=='Teleop 활성' and p.record.isEnabled() and p.stop_button.isEnabled()
+  assert len(sent)==3
 p.client.running=False
 p.close()
 ''',tmp_path)

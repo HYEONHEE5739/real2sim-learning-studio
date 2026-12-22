@@ -80,7 +80,7 @@ class RealSimSession:
             from .calibration import joint_specs
             bounds={n:e['limits']for n,e in joint_specs(plan.resolved_inputs['robot_model']['path']).items()}
             self.teleoperation=Teleoperation(devices['leader'],self.follower,model_bounds=bounds,session_id=plan.output_path.name,
-                                              device_source=plan.effective_settings['execution']['device_source'])
+                                              device_source=plan.effective_settings['execution']['device_source'], plan=plan)
             self.control=TeleoperationLoop(self.teleoperation, record=False, cameras=cameras, keep_diagnostics=True)
     def emit(self,*,tick=None,**progress):
         payload={'progress':{**control_progress(self, progress),'device_source':self.plan.effective_settings['execution']['device_source'],
@@ -155,22 +155,33 @@ class RealSimSession:
                 continue
             try:
                 if self.state == 'ALIGNING':
-                    raise ValueError('이동 및 대기 중에는 캡처와 설정 변경을 사용할 수 없습니다')
-                if c['kind']=='p2_cancel':
+                    raise ValueError('저속 이동 중에는 캡처와 설정 변경을 사용할 수 없습니다')
+                if c['kind'] in ('p2_stop','p2_cancel'):
                     if not self.recording or self.recording.status != 'recording':
                         raise ValueError('진행 중인 녹화가 없습니다.')
-                    self.recording.finish('cancelled','녹화 취소')
+                    if c['kind']=='p2_cancel':
+                        self.recording.finish('cancelled','녹화 취소')
+                    elif (self.state != 'TELEOP_ACTIVE' or not self.teleoperation.active
+                          or self.teleoperation.cancelled() or self.capture_queue.render_error
+                          or any(getattr(camera,'error',None) for camera in self.cameras.values())):
+                        self.recording.finish('incomplete','추종 또는 영상 연결이 끊겼습니다.')
+                        raise ValueError('추종 또는 영상 연결이 끊겼습니다.')
+                    else:
+                        self.recording.finish('completed')
                     self.ack(c)
+                    self.emit()
                     continue
                 if self.recording and self.recording.worker.is_alive():
-                    raise ValueError('20초 녹화 또는 저장이 진행 중입니다.')
+                    raise ValueError('녹화 또는 저장이 진행 중입니다.')
                 if c['kind']=='p2_start':
                     from .p2_video import TeleopRecording
                     if (self.closing or self.state!='TELEOP_ACTIVE' or not self.teleoperation.active
-                            or self.capture_queue.jobs or self.capture_queue.render_error
+                            or self.teleoperation.cancelled() or self.capture_queue.jobs or self.capture_queue.render_error
+                            or not {'side','wrist'} <= self.cameras.keys()
+                            or any(getattr(camera,'error',None) for camera in self.cameras.values())
                             or self.renderer.correction_enabled or not self.renderer.last_live):
                         raise ValueError('보정 전 영상과 Teleop 추종 상태, 캡처 대기열을 확인하세요.')
-                    self.recording = TeleopRecording(self.plan, wrist=c['payload']['wrist'])
+                    self.recording = TeleopRecording(self.plan)
                     self.ack(c)
                     self.emit()
                     continue
@@ -212,7 +223,8 @@ class RealSimSession:
                         feedback = self.history[-1]
                         control = next((row for row in reversed(self.control_history)
                                         if row.get('feedback_interval') == feedback['feedback_interval']),None)
-                        self.recording.capture(request,feedback,self.packets,control,self.renderer)
+                        if feedback['timestamp_ns'] > self.teleoperation.alignment_end_ns:
+                            self.recording.capture(request,feedback,self.packets,control,self.renderer)
                     except Exception as exc:
                         self.recording.finish('incomplete',str(exc))
                 if self.renderer.last_live is not None and self.state=='CONNECTING':
@@ -288,9 +300,6 @@ def run(plan,*,events,commands):
     from ..run import StageResult
     from .session_devices import construct
     verify_prepared_inputs(plan);devices,cameras,_=construct(plan)
-    if 'configuration' in plan.resolved_inputs:
-        from .p2_video import record
-        return record(plan,devices,cameras,events,commands)
     session=None;error=None; saved=False
     try:
         session=RealSimSession(plan,devices,cameras,events=events)

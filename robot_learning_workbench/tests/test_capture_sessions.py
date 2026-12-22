@@ -97,12 +97,12 @@ def test_camera_close_reports_live_thread_even_if_disconnect_returns():
 def capture_contract_snapshot():
     _,m=bound('follower')
     bounds=m.command_limits({n:e['limits'] for n,e in m.profile['joints'].items()})
-    native=m.urdf_to_calibrated({n:sum(v)/2 for n,v in bounds.items()})
+    q=[sum(bounds[n])/2 for n in JOINTS]
     history=[];s=c.Stability();end=1000000000
     for i in range(8):
-        t=end-(7-i)*100000000;history.append({'timestamp_ns':t,'native':dict(native)});s.add(t,m.calibrated_to_urdf(native))
+        t=end-(7-i)*100000000;history.append({'timestamp_ns':t,'q_measured':q.copy()});s.add(t,q)
     packet=lambda t:{'monotonic_ns':t,'unix_ns':t+1000000000}
-    state={'joint_names':list(JOINTS),'sim_joint_mapping':m.metadata(),'physical_follower_measured_joint_state':native,
+    state={'joint_names':list(JOINTS),'sim_joint_mapping':m.metadata(),'physical_q_measured':q,
       'measured_samples':history,'real_stability':s.assess(),'precision_observation_only':True,'sent_target':None,
       'timestamps':{'follower':{'start':packet(end-1000000),'end':packet(end)},'real_cameras':{
         'real_'+n:{'read_start':packet(end-25000000-2000000),'read_end':packet(end-25000000),'sequence':1} for n in ('side','wrist')}}}
@@ -129,10 +129,10 @@ def test_snapshot_rejects_false_sensor_evidence(capture_contract_snapshot,bad):
     elif bad=='resolution':images['real_side']=images['real_side'][:20]
     elif bad=='float_image':images['real_side']=images['real_side'].astype(float)
     elif bad=='missing_history':state['measured_samples']=[]
-    elif bad=='passive_command':state['sent_target']=state['physical_follower_measured_joint_state']
+    elif bad=='passive_command':state['sent_target']=state['physical_q_measured']
     elif bad=='unknown_mapping':state['sim_joint_mapping']={'schema':'UNKNOWN'}
     elif bad=='order':state['joint_names'].reverse()
-    elif bad=='nonfinite':state['physical_follower_measured_joint_state']['gripper']=np.nan
+    elif bad=='nonfinite':state['physical_q_measured'][-1]=np.nan
     else:
         with pytest.raises(ValueError):pair(arm=np.nan)
         return
@@ -160,13 +160,10 @@ def test_real_fake_camera_thread_bounded_and_released():
     assert reader.nearest() is not None
     reader.close();reader.close();assert calls==['connect','disconnect'] and not reader.thread.is_alive()
 
-def test_partial_profile_uses_raw_gripper_evidence_beyond_sdk_saturation():
-    from robot_learning_workbench.robot.calibration import PrecisionMapper,raw_from_native
-    _,full=bound('follower');p=copy.deepcopy(full.profile);p['joints']={'shoulder_pan':p['joints']['shoulder_pan']};mapper=PrecisionMapper(p)
-    native=dict.fromkeys(JOINTS,0.);specs={n:e['motor'] for n,e in full.profile['joints'].items()}
-    raw={n:raw_from_native(native[n],specs[n]) for n in JOINTS};raw['gripper']=specs['gripper']['calibration']['range_max']+10;native['gripper']=100
-    q=c.observed_positions(mapper,native,raw=raw,motor_specs=specs)
-    assert q['gripper']>np.deg2rad(100)
+def test_native_packet_without_angles_is_rejected():
+    with pytest.raises(ValueError, match='q_measured'):
+        c.align_measured([dict(timestamp_ns=1,native=dict.fromkeys(JOINTS,0.))],1)
+
 
 def test_camera_preview_shares_owned_readonly_rgb_even_if_sdk_reuses_buffer():
     from threading import Event
@@ -733,16 +730,10 @@ def test_two_actual_capture_transactions_keep_authorized_control_and_join_writer
     finally:session.close()
     assert writer_pid is not None and not Path('/proc',str(writer_pid)).exists(),'Owned save process leaked after Session close'
 
-def test_alignment_decodes_each_feedback_packet_once(monkeypatch):
-    """Six joint reads must not repeat all Precision validation six times."""
-    from robot_learning_workbench.robot import capture
-    from robot_learning_workbench.robot.calibration import JOINTS
-    calls=[]
-    def observed(mapper,native,**_):calls.append(native);return dict(native)
-    monkeypatch.setattr(capture,'observed_positions',observed)
-    rows=[dict(timestamp_ns=100+i*10,native=dict.fromkeys(JOINTS,float(i)))for i in range(3)]
-    assert capture.align_measured(rows,115,mapper=object())==[1.5]*5+[1.0]
-    assert len(calls)==len(rows),'Each feedback packet was redundantly decoded for every joint'
+def test_alignment_uses_signed_radians_and_holds_gripper():
+    rows=[dict(timestamp_ns=100+i*10,q_measured=[float(i)]*6) for i in range(3)]
+    assert c.align_measured(rows,115)==[1.5]*5+[1.0]
+
 
 def test_genuine_feedback_deadline_still_stops_and_records_the_failing_cycle(tmp_path):
     from robot_learning_workbench.robot.devices import DeviceError
@@ -1062,19 +1053,19 @@ def test_capture_session_persists_observations_at_most_every_250_ms(tmp_path, mo
     assert [payload['progress']['session_state'] for payload in durable if 'tick' not in payload] == [
         'CONNECTING', 'OBSERVING', 'DISCONNECTING', 'DISCONNECTED']
 
-def test_record_start_only_reaches_read_only_paired_worker(tmp_path, monkeypatch):
+@pytest.mark.parametrize('kind',['p2_start','p2_stop','p2_cancel'])
+def test_record_commands_only_reach_paired_worker(tmp_path, monkeypatch, kind):
     from robot_learning_workbench import ipc
-    command = dict(kind='session_record_start', payload={}, command_id='start')
+    command = dict(kind=kind, payload={}, command_id='record')
     row = dict(payload=command, run_id=tmp_path.name, seq=1, protocol_version=1)
     monkeypatch.setattr(ipc, 'command_rows', lambda *_: [row])
     replies = []
     monkeypatch.setattr(ipc, '_ack', lambda root, state, cid, status, **kw: replies.append(status))
-    for stage, inputs, expected in [('scene_capture', {}, False), ('paired_session', {}, False),
-                                     ('paired_session', {'configuration': {}}, True)]:
-        plan = NS(stage=stage, resolved_inputs=inputs)
+    for stage in ('scene_capture','capture_session','paired_session'):
         state = dict(command_seq=0, seen_commands=set(), context={})
-        commands = ipc._poll_commands(tmp_path, state, stage, plan=plan)
-        assert [c['kind'] for c in commands] == (['session_record_start'] if expected else [])
+        commands = ipc._poll_commands(tmp_path, state, stage, plan=NS(stage=stage,resolved_inputs={}))
+        expected = stage=='paired_session'
+        assert [c['kind'] for c in commands] == ([kind] if expected else [])
         assert replies[-1] == ('accepted' if expected else 'rejected')
 
 
@@ -1763,89 +1754,3 @@ def test_control_timeout_never_reuses_busy_device():
     assert any('정지 미확인' in message for message in errors)
     with pytest.raises(ValueError, match='정지 미확인'):
         loop.start('retry')
-
-
-@pytest.mark.parametrize('fault', ['cancel', 'connect', 'render', 'camera', 'disconnect', 'disk', 'decode', 'ok'])
-def test_calibration_preview_save_and_disconnection_boundaries(tmp_path, monkeypatch, fault):
-    """Exercise worker to mmap and encoders, without SDK constructors or a live camera."""
-    from robot_learning_workbench import preview, recipe
-    from robot_learning_workbench.data import video
-    from robot_learning_workbench.robot import p2_video, pose_render, capture
-
-    folder = tmp_path/'p2_sample'
-    plan = NS(output_path=folder)
-    trace, updates, seen = [], [], []
-    def fail_at(stage):
-        if stage == fault:
-            raise OSError(stage + ' interrupted')
-    def close_follower():
-        trace.append('follower')
-        if fault == 'camera':
-            raise ValueError('secondary close error')
-    counter = iter(range(10))
-    def frame(t, **kwargs):
-        seq = next(counter)
-        if seq == 2:
-            fail_at('camera')
-        stamp = dict(monotonic_ns=t-1)
-        return dict(sequence=seq+1, rgb=np.full((480,640,3),seq+1,np.uint8), read_start=stamp, read_end=stamp)
-    def read():
-        stamp = dict(monotonic_ns=time.monotonic_ns())
-        return dict.fromkeys(JOINTS,.1), dict(start=stamp, end=stamp)
-    def render(q):
-        if len(seen) == 2:
-            fail_at('render')
-        return dict(applied_sim_joint_rad=q, images=dict(side=np.full((480,640,3),100+len(seen),np.uint8)))
-    follower = NS(read=read, connect=lambda:fail_at('connect'), read_only=True, close=close_follower,
-                  bus=NS(sync_read=lambda *_a,**_k:dict.fromkeys(JOINTS,0)),
-                  last_raw=dict.fromkeys(JOINTS,2000), motor_specs={}, precision_mapper=NS(metadata=lambda:{}))
-    camera = NS(start=lambda:None, nearest=frame, close=lambda:trace.append('camera'))
-    monkeypatch.setattr(recipe,'verify_prepared_inputs',lambda _:None)
-    monkeypatch.setattr(p2_video,'_mapping',lambda _:dict(sha256='synthetic'))
-    monkeypatch.setattr(p2_video,'_record_binding',lambda _:{})
-    monkeypatch.setattr(p2_video,'_paths',lambda _:{})
-    monkeypatch.setattr(p2_video,'preview_view',lambda *_:NS(scene_identity={}, verify=lambda:None))
-    monkeypatch.setattr(pose_render,'create_pose_renderer',lambda *_:NS(render=render,close=lambda:trace.append('renderer')))
-    if fault == 'disk':
-        monkeypatch.setattr(video.AsyncVideoWriter, 'write', lambda *a,**k:fail_at('disk'))
-    if fault == 'decode':
-        monkeypatch.setattr(p2_video, '_decode', lambda *_:fail_at('decode'))
-    def events(event):
-        if event['kind'] != 'status':
-            return
-        progress = event['payload']['progress']
-        updates.append(progress['p2_frames'])
-        assert progress['session_id'] == folder.name
-        pair = [preview.read_preview_frame(tmp_path,n) for n in ('side','sim_side')]
-        assert all(meta['frame_index'] == progress['pair_id'] for meta, _ in pair)
-        assert pair[0][0]['time_s'] == pair[1][0]['time_s']
-        seen.append(tuple(image[-1] for _, image in pair))
-    def commands():
-        if len(seen) == 1:
-            assert not list(folder.glob('*.mp4'))
-            return [dict(kind='session_record_start',command_id='start')]
-        if len(seen) == 3:
-            if fault == 'disconnect':
-                camera.error = 'disconnect interrupted'
-            return [dict(kind='session_finish',command_id='finish')] + (
-                [dict(kind='cancel',command_id='cancel')] if fault=='cancel' else [])
-        return []
-    with preview.preview_session(tmp_path,events):
-        if fault in ('ok','cancel'):
-            result = p2_video.record(plan,{'follower':follower},{'side':camera},events,commands)
-            assert updates == [0,1,2] and seen == [(1,100),(2,101),(3,102)]
-            assert result.status == ('completed' if fault=='ok' else 'cancelled')
-        else:
-            with pytest.raises(OSError, match=fault+' interrupted'):
-                p2_video.record(plan,{'follower':follower},{'side':camera},events,commands)
-    report = json.loads((folder/'session-report.json').read_bytes())
-    assert sorted(trace)==['camera','follower','renderer']
-    if fault == 'ok':
-        assert report['status']=='completed' and len(report['videos'])==2
-        assert [r['pair_id'] for r in report['frames']]==[1,2]
-        assert all(r['q']==r['sim_q']==[.1]*6 for r in report['frames'])
-    else:
-        assert 'videos' not in report
-        assert report['status'] == ('cancelled' if fault=='cancel' else 'incomplete')
-        if fault != 'cancel':
-            assert report['error'] == fault+' interrupted'

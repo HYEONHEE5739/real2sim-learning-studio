@@ -130,7 +130,7 @@ def test_unready_isaac_probe_replaces_old_report_without_loading_kit(tmp_path):
     from real2sim_builder.validation import physics_probe
     from test_builder_export import legacy_scene
     from real2sim_builder.files import read
-    p=Project.create(tmp_path/'projects','unready');folder=p.root/'scratch/probe';folder.mkdir()
+    p=Project.create(tmp_path/'projects','unready');folder=p.root/'scratch/probe';folder.mkdir(parents=True)
     write(folder/'physics-isaac.json',{'status':'old_success'})
     result=physics_probe(p,legacy_scene(),folder,engine='isaac')
     assert result['status']=='NEEDS_MORE_DATA'

@@ -20,10 +20,7 @@ from .atomic import write_atomic_bytes
 JOINTS = ('shoulder_pan','shoulder_lift','elbow_flex','wrist_flex','wrist_roll','gripper')
 SCHEMA = 'so101.precision-calibration/1'
 MAPPING = 'so101.precision-joint-mapping/1'
-LEGACY_ANGLE_SWEEP = 'manual_zero_sweep/2'
-ENCODER_SWEEP = 'manual_zero_sweep/3'
 RAW_SWEEP = 'manual_zero_sweep/4'
-MANUAL_SWEEPS = (LEGACY_ANGLE_SWEEP, ENCODER_SWEEP, RAW_SWEEP)
 
 
 @dataclass(frozen=True)
@@ -269,10 +266,7 @@ def joint_raw_coordinate(entry, raw, *, observation=False):
     if first > last:
         if not observation:
             raise ValueError('Position outside URDF limits')
-        # Preserve the side of an overtravel. A taught encoder zero defines
-        # the same branch as the sweep. Older references can lie near one end.
-        # /3 grippers used the URDF midpoint. The reference kind travels with
-        # each retained joint across partial recalibrations.
+        # Encoder sweeps use their measured zero as the wrap center.
         taught_zero = entry['references'][0].get('reference_kind') == 'encoder_zero'
         center = entry['anchor_raw'] if taught_zero else (lo + hi) / 2
         return unwrap(raw, center, period)
@@ -289,7 +283,7 @@ def encoder_rad_per_count(resolution):
 
 def fit_joint(references, spec, joint, limits, reference_mode='angle'):
     if not references: raise ValueError('Record a reference first')
-    if reference_mode not in ('angle', 'legacy_endpoints', 'gripper_zero_angle', 'encoder_zero'): raise ValueError('Unknown reference mode')
+    if reference_mode not in ('angle', 'encoder_zero'): raise ValueError('Unknown reference mode')
     if len(limits) != 2 or not np.isfinite(limits).all() or limits[0] >= limits[1]:
         raise ValueError('Invalid URDF joint limits')
     if spec['resolution']<=1 or spec['calibration']['range_max']<=spec['calibration']['range_min']:
@@ -301,14 +295,6 @@ def fit_joint(references, spec, joint, limits, reference_mode='angle'):
         if ref['calibration_hash'] != spec['calibration_hash']: raise ValueError('Motor calibration changed')
     train = [r for r in references if r['split'] == 'train']
     if not train: raise ValueError('Training references missing')
-    if reference_mode == 'gripper_zero_angle':
-        if (joint != 'gripper' or spec['mode'] != 'RANGE_0_100' or spec['resolution'] != 4096 or len(train) != 2
-                or train[0]['angle_rad'] != 0 or train[0]['raw'] != 2047):
-            raise ValueError('Expected a gripper zero and one measured angular reference')
-        cal = spec['calibration']
-        if any(type(r['raw']) is not int or type(r['angle_rad']) not in (float,int)
-               or not cal['range_min'] <= r['raw'] <= cal['range_max'] for r in references):
-            raise ValueError('Gripper reference outside measured travel')
     anchor = train[0]['raw']; period = spec['resolution']
     x = np.array([unwrap(r['raw'], anchor, period) for r in train], float)
     y = np.array([r['angle_rad'] for r in train], float)
@@ -317,30 +303,16 @@ def fit_joint(references, spec, joint, limits, reference_mode='angle'):
         if (len(references) != 1 or type(anchor) is not int or y[0] != 0
                 or not 0 <= cal['range_min'] <= anchor <= cal['range_max'] < period):
             raise ValueError('Expected one encoder zero within measured travel')
-        slope = encoder_rad_per_count(period)
-    elif reference_mode != 'gripper_zero_angle':
-        fallback = math.pi / 180 if joint != 'gripper' else LEGACY_MAPPER.gripper_rad_per_percent
-        slope = fallback * (native_from_raw(anchor + 1, spec) - native_from_raw(anchor, spec))
+    slope = encoder_rad_per_count(period)
     status = 'OFFSET_ONLY_NEEDS_MORE_DATA'
     if len(train) >= 2:
         if np.ptp(x) < 20 or np.ptp(y) < math.radians(5): raise ValueError('References are not distinct enough')
         if np.ptp(x) >= period / 2: raise ValueError('Encoder branch ambiguous; use closer references')
-        if reference_mode == 'gripper_zero_angle':
-            # Pin the taught zero exactly, including on reload. Use neither the
-            # normalized opening nor the mechanical endpoints to infer the slope.
-            slope, intercept = y[1] / (x[1] - anchor), 0.
-        else:
-            slope, intercept = np.linalg.lstsq(np.c_[x - anchor, np.ones(len(x))], y, rcond=None)[0]
+        slope, intercept = np.linalg.lstsq(np.c_[x - anchor, np.ones(len(x))], y, rcond=None)[0]
         if abs(slope) < 1e-8 or not .1 <= abs(slope) / (2 * math.pi / period) <= 5:
             raise ValueError('Implausible angle scale')
         status = 'CANDIDATE_NEEDS_VALIDATION'
     else: intercept = float(y[0])
-    if joint == 'gripper' and reference_mode == 'legacy_endpoints':
-        labels = {r.get('reference_kind') for r in train}
-        openings = [r.get('opening_m') for r in train]
-        if not {'closed', 'open'} <= labels or any(v is None or not np.isfinite(v) or v < 0 for v in openings):
-            status = 'NEEDS_MORE_DATA_GRIPPER_ENDPOINTS'
-        elif max(openings) - min(openings) < .002: raise ValueError('Distinct measured opening endpoints required')
     errors = [float(slope * (unwrap(r['raw'], anchor, period) - anchor) + intercept - r['angle_rad']) for r in references]
     unwrapped = [unwrap(r['raw'], anchor, period) for r in references]
     if max(unwrapped) - min(unwrapped) >= period / 2: raise ValueError('Wrap branch spans half-turn; ambiguous')
@@ -356,7 +328,7 @@ def validate_joint(entry, tolerance_deg=2.):
     tolerance = math.radians(float(tolerance_deg))
     if not 0 < tolerance <= math.radians(5): raise ValueError('Tolerance must be >0 and <=5 degrees')
     rebuilt = fit_joint(entry['references'], entry['motor'], entry['references'][0]['joint'], entry['limits'],
-                        entry.get('reference_mode','legacy_endpoints'))
+                        entry['reference_mode'])
     if rebuilt['status'] != 'CANDIDATE_NEEDS_VALIDATION': return {**rebuilt, 'status': 'NEEDS_MORE_DATA'}
     held = [r for r in rebuilt['references'] if r['split'] == 'validation']
     train = [r for r in rebuilt['references'] if r['split'] == 'train']
@@ -375,7 +347,7 @@ def review_joint(entry, tolerance_deg=.5):
     if not np.isfinite(tolerance) or not 0 < tolerance <= 5:
         raise ValueError('Tolerance must be >0 and <=5 degrees')
     rebuilt = fit_joint(entry['references'], entry['motor'], entry['references'][0]['joint'], entry['limits'],
-                        entry.get('reference_mode','legacy_endpoints'))
+                        entry['reference_mode'])
     errors = [abs(math.degrees(e)) for r,e in zip(rebuilt['references'], rebuilt['errors_rad']) if r['split']=='train']
     maximum = max(errors)
     supported = rebuilt['status'] in ('CANDIDATE_NEEDS_VALIDATION', 'OFFSET_ONLY_NEEDS_MORE_DATA')
@@ -392,7 +364,7 @@ class PrecisionMapper:
         if profile.get('schema') != SCHEMA: raise ValueError('Unknown precision profile')
         if not profile.get('joints'):raise ValueError('Profile must contain a calibrated joint')
         procedure = profile.get('procedure')
-        swept = procedure in MANUAL_SWEEPS
+        swept = procedure == RAW_SWEEP
         if str(procedure).startswith('manual_zero_sweep/') and not swept:
             raise ValueError('Unknown manual sweep procedure')
         retained = profile.get('retained_joints', [])
@@ -405,7 +377,7 @@ class PrecisionMapper:
             if joint not in JOINTS or entry['status'] not in ('CALIBRATED_MANUAL', 'VALIDATED_MANUAL', 'REVIEWED_MANUAL'): raise ValueError('Unknown profile joint status')
             if any(r['joint']!=joint for r in entry['references']):raise ValueError('Profile joint/reference mismatch')
             if entry['status']=='CALIBRATED_MANUAL':
-                checked=fit_joint(entry['references'],entry['motor'],joint,entry['limits'],entry.get('reference_mode','angle'))
+                checked=fit_joint(entry['references'],entry['motor'],joint,entry['limits'],entry['reference_mode'])
                 if checked['status']not in('OFFSET_ONLY_NEEDS_MORE_DATA','CANDIDATE_NEEDS_VALIDATION'):raise ValueError('Manual reference calculation failed')
                 if entry.get('physical_verified')is not False:raise ValueError('Manual calculation does not establish physical verification')
             elif entry['status']=='REVIEWED_MANUAL':
@@ -417,14 +389,6 @@ class PrecisionMapper:
                 motor = entry['motor']
                 cal = motor['calibration']
                 hand = joint == 'gripper'
-                legacy_hand = hand and (procedure == LEGACY_ANGLE_SWEEP or
-                    (procedure == RAW_SWEEP and joint in retained and entry['reference_mode'] == 'gripper_zero_angle'))
-                if hand:
-                    mode = 'gripper_zero_angle' if legacy_hand else 'encoder_zero'
-                elif procedure == RAW_SWEEP and (joint not in retained or entry['reference_mode'] != 'angle'):
-                    mode = 'encoder_zero'
-                else:
-                    mode = 'angle'
                 if (any(type(cal[k]) is not int for k in ('id','homing_offset','drive_mode','range_min','range_max'))
                         or not -2047 <= cal['homing_offset'] <= 2047 or cal['drive_mode'] != 0
                         or entry.get('physical_verified') is not False or entry['direction'] != checked['direction']
@@ -432,11 +396,10 @@ class PrecisionMapper:
                         or motor['resolution'] != 4096 or motor['calibration_hash'] != profile['identity']['calibration_sha256']
                         or motor['mode'] != ('RANGE_0_100' if hand else 'DEGREES')
                         or cal['id'] != JOINTS.index(joint)+1 or not 0 <= cal['range_min'] <= 2047 <= cal['range_max'] <= 4095
-                        or entry['status'] != ('VALIDATED_MANUAL' if legacy_hand else 'REVIEWED_MANUAL')
-                        or entry['reference_mode'] != mode
-                        or (procedure == RAW_SWEEP and joint not in retained
-                            and entry['references'][0].get('reference_kind') != 'encoder_zero')
-                        or [r['split'] for r in entry['references']] != (['train','train','validation'] if legacy_hand else ['train'])
+                        or entry['status'] != 'REVIEWED_MANUAL'
+                        or entry['reference_mode'] != 'encoder_zero'
+                        or entry['references'][0].get('reference_kind') != 'encoder_zero'
+                        or [r['split'] for r in entry['references']] != ['train']
                         or entry.get('validation') != checked.get('validation')):
                     raise ValueError(joint + ': manual sweep evidence, direction or verification mismatch')
             for key in ('anchor_raw', 'reference_angle_rad', 'rad_per_count', 'raw_domain'):
@@ -447,16 +410,14 @@ class PrecisionMapper:
         try: return joint_angle(entry, raw, observation=observation)
         except ValueError as exc: raise ValueError(joint + ': ' + str(exc)) from exc
 
-    def raw_to_urdf(self, raw, native=None):
-        """Strict model coordinates. Native values are only for old partial profiles."""
+    def raw_to_urdf(self, raw):
+        """Model coordinates for a fully calibrated arm."""
         raw = values(raw)
-        q = {} if len(self.profile['joints']) == len(JOINTS) else LEGACY_MAPPER.calibrated_to_urdf(values(native))
-        for joint in JOINTS:
-            if joint in self.profile['joints']:
-                q[joint] = self._forward(raw[joint], joint)
-        return q
+        if set(self.profile['joints']) != set(JOINTS):
+            raise ValueError('Six measured joints required')
+        return {joint: self._forward(raw[joint], joint) for joint in JOINTS}
 
-    def raw_to_observation(self, raw, *, motor_specs=None):
+    def raw_to_observation(self, raw):
         """Decode homed integer registers, retaining out-of-travel measurements."""
         if not isinstance(raw, Mapping) or set(raw) != set(JOINTS):
             raise ValueError('Expected exact SO101 joints in raw feedback')
@@ -465,18 +426,12 @@ class PrecisionMapper:
         for joint in JOINTS:
             position = raw[joint]
             entry = joints.get(joint)
-            if entry is None and (motor_specs is None or joint not in motor_specs):
+            if entry is None:
                 raise ValueError(joint + ': missing measured calibration')
-            spec = entry['motor'] if entry else motor_specs[joint]
+            spec = entry['motor']
             period = spec['resolution']
             if type(position) is not int or not 0 <= position < period:
                 raise ValueError(f'{joint}: invalid integer Present_Position raw={position!r}')
-            if entry is None:
-                # Historical partial observation profiles alone use the old convention.
-                native = native_from_raw(position, spec)
-                q[joint] = (native * LEGACY_MAPPER.gripper_rad_per_percent if joint == 'gripper'
-                            else math.radians(native))
-                continue
             angle = self._forward(position, joint, observation=True)
             recovered = entry['anchor_raw'] + (angle-entry['reference_angle_rad']) / entry['rad_per_count']
             if not math.isfinite(angle) or abs(math.remainder(recovered-position, period)) > 1e-7:

@@ -16,6 +16,8 @@ from importlib.metadata import version
 import os
 import av
 import numpy as np
+from ..recipe import output_conflict
+from ..results import _move
 from .native import (Catalog,DatasetIdentity,NativeEpisode,DataError,load_catalog,read_array,episode_group,recorded_joint_correction,
                      atomic_json,read_json,share_file,digest,_sync,task_object_ids,evaluation_sources)
 from .control_contract import control_contract, contract_differences
@@ -97,12 +99,18 @@ def lerobot_catalog(root,*,expected=None):
                    metadata={**provenance, 'fps':meta.fps})
 
 
+def _new_output(path):
+    path = Path(path).absolute()
+    if os.path.lexists(path):
+        raise DataError('OUTPUT_EXISTS', 'output', output_conflict(path))
+    return path.parent.resolve() / path.name
+
+
 def create_staging(output,*,features,fps,repo_id='workbench/native'):
     """Return the unmodified official Dataset; only publish makes it visible."""
     from ..run import output_auxiliary_path
-    _pinned();output=Path(output).resolve();staging=output_auxiliary_path(output, '.staging')
-    if output.exists():raise DataError('OUTPUT_EXISTS',str(output),'immutable Native Dataset exists')
-    if staging.exists():raise DataError('NATIVE_STATE_UNKNOWN',str(staging),'unfinished conversion; explicit inspection/discard required')
+    _pinned();output=_new_output(output);staging=output_auxiliary_path(output, '.staging')
+    if os.path.lexists(staging):raise DataError('NATIVE_STATE_UNKNOWN','staging',output_conflict(staging))
     from lerobot.datasets.lerobot_dataset import LeRobotDataset
     dataset=LeRobotDataset.create(repo_id,fps=fps,features=features,root=staging,video_backend='pyav')
     try:atomic_json(staging/'workbench-publication.json',{'schema_version':1,'state':'staging'})
@@ -115,7 +123,7 @@ def create_staging(output,*,features,fps,repo_id='workbench/native'):
 def publish(dataset,output,*,checkpoint=None,before_publish=None):
     """Close official writers and check footers/counts, not full arrays/video decode."""
     import pyarrow.parquet as pq
-    output=Path(output).resolve();staging=dataset.root
+    output=Path(output).absolute();staging=dataset.root
     from ..run import output_auxiliary_path
     if staging!=output_auxiliary_path(output, '.staging'):raise DataError('DATA_INVALID','staging','wrong owned output')
     dataset.finalize()
@@ -137,11 +145,11 @@ def publish(dataset,output,*,checkpoint=None,before_publish=None):
     if checkpoint:checkpoint()
     if before_publish:
         before_publish()
-    if output.exists():raise DataError('OUTPUT_EXISTS',str(output),'publish target already exists')
     marker=staging/'workbench-publication.json'
-    atomic_json(marker,{'schema_version':1,'state':'complete'})
+    marker.unlink()
+    _sync(staging)
     try:
-        os.rename(staging,output)
+        _move(staging,output)
     except OSError as error:
         # A reported rename failure leaves diagnostic staging, even if copied elsewhere.
         if staging.is_dir():
@@ -149,6 +157,8 @@ def publish(dataset,output,*,checkpoint=None,before_publish=None):
                 atomic_json(marker,{'schema_version':1,'state':'staging'})
             except OSError as cleanup_error:
                 error.add_note(f'Cannot restore staging marker: {cleanup_error}')
+        if isinstance(error, FileExistsError):
+            raise DataError('OUTPUT_EXISTS', 'output', output_conflict(output)) from error
         raise
     _sync(output.parent);return output
 
@@ -406,9 +416,6 @@ def recorded_task(catalog: Catalog,ep: NativeEpisode) -> str|None:
         tasks=ep.metadata.get('official_episode_metadata',{}).get('tasks',[])
         return tasks[0]if len(tasks)==1 else None
     value=catalog.execution.get('single_task')
-    if value is None:
-        definition=ep.metadata.get('legacy_attributes',{}).get('task_definition')
-        value=definition.get('language_instruction')if isinstance(definition,dict)else definition
     return value if isinstance(value,str)and value.strip()else None
 
 
@@ -812,20 +819,17 @@ def materialize_mix(recipe, *, output=None, base_dir=None, dry_run=False, expect
     if not isinstance(feedback, list) or any(not isinstance(path, str) or not path.strip() for path in feedback):
         raise DataError('MIX_INVALID', 'feedback_evaluations', 'Expected a list of evaluation run folders')
     exposures, evaluations = [], []
-    partial = False
     for path in feedback:
         evaluation = load_catalog(base / path)
         if evaluation.kind != 'native' or evaluation.execution.get('stage') not in EVALUATION_STAGES:
             raise DataError('MIX_INVALID', 'feedback_evaluations', 'Feedback must identify original evaluation runs')
         paths.append(base / path)
         evaluations.append(evaluation)
-        origins, incomplete = evaluation_sources(evaluation)
-        exposures.extend(origins)
-        partial |= incomplete
+        exposures.extend(evaluation_sources(evaluation))
     pairs, contract, origins, verified = _publication_inputs(catalogs, None, mix=spec)
     plan, selected = _plan_materialization(spec, catalogs, pairs, origins, verified)
     used = [cat for row, cat in zip(spec['sources'], catalogs) if plan['counts'][row['id']]]
-    plan.update(_feedback_plan(used, exposures, partial=partial, pairs=selected, origins=origins))
+    plan.update(_feedback_plan(used, exposures, pairs=selected, origins=origins))
     hashes = {}
     bound = catalogs + evaluations
     plan['input_sha256'] = _mix_input_sha(bound, selected, plan['cameras'], hashes=hashes)
@@ -837,7 +841,7 @@ def materialize_mix(recipe, *, output=None, base_dir=None, dry_run=False, expect
         raise DataError('OUTPUT_CONFLICT', 'output', '원본과 분리된 새 폴더를 선택하세요.')
     preview = {**plan, 'output': str(target)}
     if os.path.lexists(destination) or os.path.lexists(stage):
-        preview['output_conflict'] = f'출력 또는 임시 경로가 이미 있습니다 · {target} · 새 경로를 선택하세요.'
+        preview['output_conflict'] = output_conflict(destination.absolute() if os.path.lexists(destination) else stage)
     if dry_run:
         for cat, ep in selected:
             _task_text(cat, ep, None, True)
@@ -897,8 +901,8 @@ def export_expert_corrections(source, output, *, expected_identity):
 
     root = Path(source).resolve()
     destination = Path(output)
-    target = destination.resolve()
-    if os.path.lexists(destination) or target.is_relative_to(root):
+    target = _new_output(destination)
+    if target.is_relative_to(root):
         raise DataError('OUTPUT_CONFLICT', 'output', '원본과 분리된 새 폴더를 선택하세요.')
     if not (root / 'run.json').is_file():
         raise DataError('EXPERT_INVALID', 'source', '종료된 전문가 교정 원본을 선택하세요.')
@@ -955,7 +959,7 @@ def _write_materialization(catalogs, output, pairs, contract, origins, *, verifi
     """Write only the validated rows. Never resample a mix while publishing it."""
     catalog, merged = catalogs[0], len(catalogs) > 1
     chosen = [ep for _, ep in pairs]
-    output=Path(output).resolve()
+    output=_new_output(output)
     if any(output.is_relative_to(ep.source_root) or ep.source_root.is_relative_to(output) for ep in chosen):raise DataError('OUTPUT_CONFLICT','output','separate materialization space required')
     if not chosen:raise DataError('CURATION_INVALID','selection','empty requested split')
     labels = [_task_text(cat, ep, task, contract is not None) for cat, ep in pairs]
@@ -1441,7 +1445,7 @@ def export_real_eval_episodes(source, output, *, episode_ids, expected_identity,
     from .native import _inactive
 
     _pinned()
-    root, output = Path(source).resolve(), Path(output).resolve()
+    root, output = Path(source).resolve(), _new_output(output)
     if root.is_relative_to(output) or output.is_relative_to(root):
         raise ValueError('Select a separate, new output directory')
     if not episode_ids or len(set(episode_ids)) != len(episode_ids):

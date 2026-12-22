@@ -5,9 +5,9 @@
 2026-10-25 최종 결정: 새 플랫폼 개발 기준은 **Isaac Sim5.1 / Isaac Lab2.3 / LeRobot0.4.1 / MuJoCo3.3.7**이다. 업그레이드는 진행하지 않는다. 최신 버전 조사는 참고 이력이며 신규 환경 분리·분리 추론·업그레이드 대응 코드는 개발 범위에 포함하지 않는다. 기존 UI/엔진 worker의 필요에 따른 프로세스 분리는 유지한다.
 
 
-후속 구현 명세의 범위·순서는 기능 범위 색인 (`git show f37be8a:CAPABILITY-MAP.md`), v8 미확정 동작·실물/Calibration Interface·Episode 호환성의 착수 조건은 [구현 전 확인 목록](preimplementation-checks.md)에서 관리한다. Interface 방향 유지는 이 확인 항목의 검증 완료를 뜻하지 않는다.
+후속 구현 명세의 범위·순서는 기능 범위 색인 (`git show f37be8a:CAPABILITY-MAP.md`), v8 미확정 동작·실물/Calibration Interface·Episode 호환성의 착수 조건은 구현 전 확인 목록 (당시 문서 `preimplementation-checks.md`)에서 관리한다. Interface 방향 유지는 이 확인 항목의 검증 완료를 뜻하지 않는다.
 
-작성: 2026-10-25. 상태: 상세 명세 및 S/T·D/R·RO01~RO03의 승인된 순수/파일/프로세스/fake 범위 구현. 별도 Schema 파일·패키지 변환은 생성하지 않았다. [요구사항](requirements.md)이 우선하며 [아키텍처](architecture.md)의 파일 배치와 [데이터 계약](data-contracts.md)의 저장 책임을 구체화한다. 기존 v8 원본과 계산·시점은 [이관 검증](migration-validation.md)을 따른다.
+작성: 2026-10-25. 상태: 상세 명세 및 S/T·D/R·RO01~RO03의 승인된 순수/파일/프로세스/fake 범위 구현. 별도 Schema 파일·패키지 변환은 생성하지 않았다. 요구사항 (당시 문서 `requirements.md`)이 우선하며 [아키텍처](architecture.md)의 파일 배치와 [데이터 계약](data-contracts.md)의 저장 책임을 구체화한다. 기존 v8 원본과 계산·시점은 이관 검증 (당시 문서 `migration-validation.md`)을 따른다.
 
 `api-and-interface-design` 스킬의 계약 우선, 입력 검증, 일관된 오류, 상태 소유권과 중복 실행 방지 원칙을 적용한다. 로컬 Python/파일/프로세스 Interface이며 REST 서버·DB·API gateway를 추가하지 않는다. 아래 타입과 signature는 문서 표기이고 새 ABC·Wrapper의 구현 요구가 아니다.
 
@@ -392,7 +392,7 @@ capture.py의 align_measured/Stability/assess_pair/prepare_snapshot은 B03 수�
 
 ### Native 저장 경계 재검토 — 2026-10-26
 
-2026-10-26 최종 C 전환: **공식 Native 파일 + 최소 실행 Metadata**를 구현했다. NATIVE-01/02/03의 로컬 파일·공식 CPU 소비자 관문을 통과했다. [전환 보고](native-dataset-transition.md)를 현재 계약으로 사용한다. 이전 [비교·차단 보고](dataset-storage-review.md)는 수정하지 않은 조사 이력이다. 엔진·실물·UI·공식 Trainer 학습 실행은 미검증이며 BU/E를 시작하지 않았다.
+2026-10-26 최종 C 전환: **공식 Native 파일 + 최소 실행 Metadata**를 구현했다. NATIVE-01/02/03의 로컬 파일·공식 CPU 소비자 관문을 통과했다. 전환 보고 (당시 문서 `native-dataset-transition.md`)를 현재 계약으로 사용한다. 이전 비교·차단 보고 (당시 문서 `dataset-storage-review.md`)는 수정하지 않은 조사 이력이다. 엔진·실물·UI·공식 Trainer 학습 실행은 미검증이며 BU/E를 시작하지 않았다.
 
 ## 12. Builder가 Scene을 만들고 검증한 뒤 발행하는 과정
 
@@ -423,7 +423,7 @@ E05의 source_pool은 공식 EpisodeData/명시 EpisodeID 순서를 소비한다
 
 ## 2026-10-27 — MuJoCo Source/Annotation 실행 연결
 
-[구현 경계](mujoco-workflows-ik.md): Source의 inputs.engine_config는 기존 E02 ModelConfig 필드 JSON, inputs.resume_dataset은 불변 Native C 입력이다. execution.episode_time_s/reset_time_s를 명시한다. device_profile은 calibration_id/calibration_path/sdk이며 RO Leader mapping identity를 Scene과 재대조한다. 실제 장치 연결은 이번에 실행하지 않았다. Source는 save/discard 명령을 추가 지원하며 explicit episode_id가 필요하다. 빈 save는 완료 Episode를 만들지 않고 cooldown에 들어간다. cooldown에는 cancel 외 명령을 rejected(reason)로 응답한다. 실제 step 완료 이후 ACK하며 stage가 거부 사유를 가진 rejected ACK를 반환할 수 있다. 기존 중복 command ID/worker claim 규칙은 유지한다.
+구현 경계 (당시 문서 `mujoco-workflows-ik.md`): Source의 inputs.engine_config는 기존 E02 ModelConfig 필드 JSON, inputs.resume_dataset은 불변 Native C 입력이다. execution.episode_time_s/reset_time_s를 명시한다. device_profile은 calibration_id/calibration_path/sdk이며 RO Leader mapping identity를 Scene과 재대조한다. 실제 장치 연결은 이번에 실행하지 않았다. Source는 save/discard 명령을 추가 지원하며 explicit episode_id가 필요하다. 빈 save는 완료 Episode를 만들지 않고 cooldown에 들어간다. cooldown에는 cancel 외 명령을 rejected(reason)로 응답한다. 실제 step 완료 이후 ACK하며 stage가 거부 사유를 가진 rejected ACK를 반환할 수 있다. 기존 중복 command ID/worker claim 규칙은 유지한다.
 
 Annotation은 기록된 original Source의 ModelConfig/units/frame/joint order/pre-step clock을 검증하고 원 Source initial을 복원한다. 수동 boundary는 실제 물리 통과 후 별도로 채택한다. 별도 Source signal/metric 및 Annotation metric 실행은 현재 지원하지 않아 명시 오류이며 무시하지 않는다. 단일 env 기본 v8 경로를 검증했다.
 
@@ -432,7 +432,7 @@ E06-a bind_kinematics/solve_dls는 URDF SHA·robot_base/tool0·m/rad·관절 순
 
 ## LeRobot 학습 데이터셋 변환과 병합
 
-2026-10-27 [구현·근거](l03-lerobot-dataset.md). `data.lerobot.control_contract(source)`는 검증된 JOINTS/model rad/pre-step measured state와 recorded absolute joint_targets의 의미 및 Scene/Calibration/모델·카메라/control clock identity를 반환한다. 외부 공식 Dataset에 이 Metadata를 강제하지 않으며 불명 의미의 자동 Merge는 거부한다.
+2026-10-27 구현·근거 (당시 문서 `l03-lerobot-dataset.md`). `data.lerobot.control_contract(source)`는 검증된 JOINTS/model rad/pre-step measured state와 recorded absolute joint_targets의 의미 및 Scene/Calibration/모델·카메라/control clock identity를 반환한다. 외부 공식 Dataset에 이 Metadata를 강제하지 않으며 불명 의미의 자동 Merge는 거부한다.
 
 기존 `materialize`에 `merge(sources,output,*,split=None,independent=False,task=None)`를 연결하며 같은 공식 writer를 사용한다. 현재 Native끼리 또는 official끼리만 지원하고 family 혼합은 먼저 별도 명시 materialize한다. float32/64 저장의 정확한 승격은 허용하나 joint order/unit/action/observation/camera/control 계약 차이는 거부한다. 새 caller용 Signature 인자 타입은 소유 모듈에 있다.
 
@@ -468,14 +468,14 @@ pre-step observation/RGB·joint_targets(후처리 원값), commands/applied_join
 
 Native execution에는 전체 Policy record digest·파일/processor SHA·checkpoint step/학습 Dataset identity와 평가 계약을 기록한다. raw Recipe SHA는 각 Episode에 남긴다. Resume는 출력/누적 목표가 달라도 동일한 실제 함수/파라미터/명령/시간 계약인지 확인한다. 완료 failure Episode도 새 출력으로 상속하므로 attempt 상태 failure와 success=false는 미완료라는 뜻이 아니다. 취소/불완전/적용 불명 중간 step은 정상 Episode로 공개하지 않는다. 성공률 분모는 취소/거부/오류를 포함한 기록된 모든 attempt다.
 
-오류는 원 code/issues/effect·traceback을 보존하고 실제 적용 뒤 오류를 not_applied로 표시하지 않는다. Reset의 관측된 실패를 history에 기록하고 불명 crash claim은 자동 Resume하지 않는다. 모든 영상 abort와 Native owner close를 시도한다. 실제 Task 성공0과 실행 경로 검증 완료를 구분한 [결과](p01-simulation-rollout.md)를 기준으로 한다.
+오류는 원 code/issues/effect·traceback을 보존하고 실제 적용 뒤 오류를 not_applied로 표시하지 않는다. Reset의 관측된 실패를 history에 기록하고 불명 crash claim은 자동 Resume하지 않는다. 모든 영상 abort와 Native owner close를 시도한다. 실제 Task 성공0과 실행 경로 검증 완료를 구분한 결과 (당시 문서 `p01-simulation-rollout.md`)를 기준으로 한다.
 
 
 ## 2026-10-27 C01/C02 — UI가 직접 소비할 Curation 함수
 
 새 UI 계층 없이 data/curation.py의 일반 함수를 사용한다. `inspect_dataset(source, *, split=None)`는 현재 선택의 original outcome/seed/lineage/역사적 partition과 별도 원 Native run attempt scope를 반환한다. 취소/pending은 완료 Episode로 추가하지 않는다. `filter_episodes`는 기록된 성공/category/split으로 ID를 고른다. `revision_history`는 현재→parent→원본/공식 materialized identity를 반환한다.
 
-2026-11-02: 관절값 분포 히스토그램과 Dataset 관절값 비교 기능은 UI·작업 호출·전용 계산 API에서 제거했다. 영상 재생, 기록된 관절 시간 그래프, 작업 물체 초기 위치 분포, Trim·Revision·Split·Export는 유지한다. Export는 현재 열린 선별본 전체를 변환한다. 내보내기 범위 UI는 제거했다. `data.revisions.save_revision`은 역할→Catalog 매핑을 반환하며, 무분할은 all 한 개, 분할은 train/val별 독립 Revision을 같은 버전 디렉터리에 게시한다. Dataset Merge는 여러 공식 Dataset 폴더를 명시 선택한다. [현재 저장·병합 계약](curation-split-datasets.md)을 따른다.
+2026-11-02: 관절값 분포 히스토그램과 Dataset 관절값 비교 기능은 UI·작업 호출·전용 계산 API에서 제거했다. 영상 재생, 기록된 관절 시간 그래프, 작업 물체 초기 위치 분포, Trim·Revision·Split·Export는 유지한다. Export는 현재 열린 선별본 전체를 변환한다. 내보내기 범위 UI는 제거했다. `data.revisions.save_revision`은 역할→Catalog 매핑을 반환하며, 무분할은 all 한 개, 분할은 train/val별 독립 Revision을 같은 버전 디렉터리에 게시한다. Dataset Merge는 여러 공식 Dataset 폴더를 명시 선택한다. 현재 저장·병합 계약 (당시 문서 `curation-split-datasets.md`)을 따른다.
 
 `review_frame(source, selection_id, frame, *, cameras=None, fields=None)`의 frame은 선택-relative이며 원 ordinal/기록값·RGB numpy copy/정확한 MP4 PTS를 같이 반환한다. 누락/non-CFR 구간은 이전 frame으로 숨기지 않는다. `rgb_statistics(source, camera, *, split=None, stride=1)`는 선택 구간 decode RGB 수와 통계 표본 수를 나누어 반환한다. stride가 decoder workload를 같은 비율로 줄이는 보장은 없다.
 
@@ -493,7 +493,7 @@ Native execution에는 전체 Policy record digest·파일/processor SHA·checkp
 
 실제 reset_placements는 신규 규칙에서 Object별 local/requested_world/payload/applied_world/observed_world Pose와 validation을 반환한다. 실패 전 미적용·검증된 rollback·부분 SDK 쓰기의 unknown을 구분하며 실패 attempt에도 근거를 보존한다. Native 저장/Resume 형식·Task 판정·IK 정책은 재사용한다. Isaac Random 다음 attempt는 새 worker이며 fresh_worker_required로 표시한다.
 
-`real2sim_builder.project.validate_horizontal_layout(scene, *, table, workspace, blocks, robot_frame='robot_base')`는 opt-in 읽기 전용 초기 box-layout 검사다. 높이/Base 위치/Camera/URDF·Calibration 값을 수정하지 않고 calibration_verified=false다. [적용 범위·실제 결과](random-placement-horizontal.md).
+`real2sim_builder.project.validate_horizontal_layout(scene, *, table, workspace, blocks, robot_frame='robot_base')`는 opt-in 읽기 전용 초기 box-layout 검사다. 높이/Base 위치/Camera/URDF·Calibration 값을 수정하지 않고 calibration_verified=false다. 적용 범위·실제 결과 (당시 문서 `random-placement-horizontal.md`).
 
 ## 2026-10-28 Position Target Saturation / Applied Action
 
@@ -503,11 +503,11 @@ Native execution에는 전체 Policy record digest·파일/processor SHA·checkp
 
 실행 recording은 `position_target_policy=saturation_inward_v1`, `joint_targets_role=applied`를 선언한다. `control_contract.command_processing={position_target_policy: saturation_inward_v1, training_target: applied}`는 새 공식 LeRobot Metadata에서도 보존하며 과거 requested-target 자료와 자동 Merge하지 않는다. 과거 Native/LeRobot을 수정하거나 새 계약으로 재명명하지 않는다. Resume는 기존 identity 검사로 정책이 다른 실행을 거부한다.
 
-DataGen은 기존 DLS/Best Effort candidate의 별도 유효성/limit/0.5rad jump 검사를 통과한 뒤 최종 engine payload를 Saturation하고 직전 실제 적용 arm target 대비0.5rad를 다시 검사한다. candidate 미수렴 진단을 수렴으로 바꾸지 않는다. 실물 Follower의 command binding/encoder/range 승인과 SDK 전송은 별도이며 이번에 활성화하지 않는다. 상세 실행/보존은 [결과](position-saturation-recovery.md)에 기록한다.
+DataGen은 기존 DLS/Best Effort candidate의 별도 유효성/limit/0.5rad jump 검사를 통과한 뒤 최종 engine payload를 Saturation하고 직전 실제 적용 arm target 대비0.5rad를 다시 검사한다. candidate 미수렴 진단을 수렴으로 바꾸지 않는다. 실물 Follower의 command binding/encoder/range 승인과 SDK 전송은 별도이며 이번에 활성화하지 않는다. 상세 실행/보존은 결과 (당시 문서 `position-saturation-recovery.md`)에 기록한다.
 
 ## 2026-10-28 확장 — 추가 수집·Vector·Smol·Preview
 
-[실제 통합 결과](resume-multienv-smolvla-preview.md)가 이번 사용자 요청 R01/M01/M02/L04/U05/X02의 기준이다. 과거 같은 번호의 작업과 구분한다.
+실제 통합 결과 (당시 문서 `resume-multienv-smolvla-preview.md`)가 이번 사용자 요청 R01/M01/M02/L04/U05/X02의 기준이다. 과거 같은 번호의 작업과 구분한다.
 
 - Source/DataGen `execution.num_episodes`는 추가 완료 수(Source recording_only)/추가 성공 수(DataGen), `execution.resume=true`는 기존 `output.directory` Native에 immutable segment를 추가한다. DataGen `max_attempts`도 이번 추가 예산이며 runtime에서 기존 소비 수를 더한다. legacy cumulative 필드·새 출력 `resume_dataset`과 동시 사용하지 않는다. `resume=false`는 기존 출력에 쓰지 않는다.
 - UI/새 Recipe의 환경 수는 `env_num`(기본1)이다. 내부에서 `num_envs`로 해석하며 두 이름 동시 선언을 거부한다. Episode/attempt ID와 `env_index`는 별개다. Resume에서 Env 수만 바꾸는 것은 데이터/모델/recording 계약이 같을 때 가능하다.
@@ -552,17 +552,17 @@ All new-run suggestions remain editable; old artifacts are never migrated.
 
 `capture_session`과 `paired_session`은 연결 후 먼저 관측한다. Leader와 Precision 구성이 있으면 두 화면의 기존 버튼으로 [Teleop 시작 자세](data-contracts.md#teleop-start-pose)를 확인한다. 직접 시야의 일반 Teleop은 Scene과 카메라 없이 사용할 수 있다. Real / Sim은 등록한 Scene Package와 엔진, Follower 및 카메라가 필요하다.
 
-`teleop_start`는 현재 Worker가 제시한 `request_id`와 단조 시계의 클릭 시각 `requested_ns`만 받는다. 시각이 미래이거나 1초가 지났거나 미리보기와 맞지 않으면 실행하지 않는다. `teleop_stop`은 빈 payload를 사용한다. 세션 heartbeat로 클릭을 대신할 수 없다. 이동·대기 중에는 `ALIGNING`과 `teleop_active=false`를 유지한다. 대기 중에는 새 미리보기로만 다음 동작을 요청할 수 있다.
+`teleop_start`는 현재 Worker가 제시한 `request_id`와 단조 시계의 클릭 시각 `requested_ns`만 받는다. 시각이 미래이거나 1초가 지났거나 미리보기와 맞지 않으면 실행하지 않는다. `teleop_stop`은 빈 payload를 사용한다. 세션 heartbeat로 클릭을 대신할 수 없다. 관측 상태에서만 시작을 받는다. 정렬 중에는 `ALIGNING`과 `teleop_active=false`를 유지한다. 정착과 재검사 후 같은 요청에서 `TELEOP_ACTIVE`로 전환한다. 중단은 전환에 우선하며 재연결 시 이전 요청을 폐기한다. 실물 저속 정렬은 [설치 자료](data-contracts.md#실물-저속-정렬의-설치-자료)를 확인한다.
 
 `Teleoperation`은 장치 신원, 보정, 현재 자세와 Goal, 모드·토크를 확인한다. 새로 토크를 켜는 축은 현재 실측 RAW로 Goal을 초기화하고 재독한다. 이미 켜진 축의 기존 목표는 별도로 검사한다. 초기화와 제어 주기는 200ms, 피드백은 100ms, UI heartbeat는 1.5초 제한을 유지한다. 이 권한은 현재 세션의 감독 Teleop에만 적용한다.
 
-`TeleoperationLoop`가 이동·대기·추종 중 직렬 통신을 30Hz로 단독 소유한다. 카메라·렌더·파일 저장은 루프 밖에서 수행한다. 제어 기록을 선택한 경우 Native Recorder에는 추종 행만 전달한다. 300행 대기열이 가득 차거나 기록에 실패하면 제어를 중단한다. 미기록 행은 세션 보고서에 남긴다.
+`TeleoperationLoop`가 이동·추종 중 직렬 통신을 30Hz로 단독 소유한다. 카메라·렌더·파일 저장은 루프 밖에서 수행한다. 제어 기록을 선택한 경우 Native Recorder에는 추종 행만 전달한다. 300행 대기열이 가득 차거나 기록에 실패하면 제어를 중단한다. 미기록 행은 세션 보고서에 남긴다.
 
 Project 등록 Scene identity와 실제 Manifest를 설정 복원·prepare에서 대조하고, 장치 연결 뒤 Prepared 입력을 재검사한다. render child 시작 직전에도 Scene·엔진 설정 SHA를 Prepared 값과 비교한다. NativeRenderer는 실제 MuJoCo/Isaac Scene의 관절 **상태**를 Follower 측정값으로 갱신한다. Leader 요청을 Sim 실측으로 대신 쓰거나 추가 runtime offset·IK·Physics rollout을 사용하지 않는다. Isaac 상태의 float32 표현 차이는 applied_sim_joint_rad/delta로 보존한다. 구형 Candidate 기반 paired_rerender Stage/전용 런타임은 제거된 상태이며 기존 real_sim Stage는 명시 offline 검사만 허용한다.
 
 사용자 명령은 기존 ordered/idempotent R03 ACK 계약을 유지한다. 주기 heartbeat는 최신 run-owned 값 하나이며 완료 ACK가 아니다. Stop/cancel은 같은 batch의 시작/Capture보다 우선하고 Goal 전송 직전에도 취소를 확인한다. 제어 thread 종료 뒤 port를 닫는다. 종료가 불명일 때 SDK를 동시에 disconnect하지 않으며 나머지 소유 Camera/렌더/Writer 정리는 계속하고 실패/unknown을 남긴다. 준비 중 중단이면 Worker를 시작하지 않고, start 응답 대기 중 중단이면 반환된 owned handle에 cancel을 보낸다. Stop/Close는 Torque를 임의 해제하지 않는다.
 
-저장은 기존 real2sim.snapshot/1 + real2sim.paired-observation/1이다. 같은 frozen 측정 q에 대한 Real2/Sim2 원본을 게시하고 네 경로를 목록에 반환한다. Snapshot은 학습 Action을 만들지 않으며 별도 Native Teleop 기록도 training_ready=false다. Camera/joint skew100ms·age200ms·안정성·새 sequence 조건은 유지한다. Capture 요청 가능 상태와 그 순간 데이터의 저장 적격성은 별개다. Pair는 hardware 동시 노출·물리 Calibration 승인이 아니다. 현재 결과와 전체 이관 공백은 [Teleop 복구·감사](leader-teleop-recovery.md), 이전 UI 피드백은 [Capture 피드백](capture-feedback.md) 참조.
+저장은 기존 real2sim.snapshot/1 + real2sim.paired-observation/1이다. 같은 frozen 측정 q에 대한 Real2/Sim2 원본을 게시하고 네 경로를 목록에 반환한다. Snapshot은 학습 Action을 만들지 않으며 별도 Native Teleop 기록도 training_ready=false다. Camera/joint skew100ms·age200ms·안정성·새 sequence 조건은 유지한다. Capture 요청 가능 상태와 그 순간 데이터의 저장 적격성은 별개다. Pair는 hardware 동시 노출·물리 Calibration 승인이 아니다. 현재 결과와 전체 이관 공백은 Teleop 복구·감사 (당시 문서 `leader-teleop-recovery.md`), 이전 UI 피드백은 Capture 피드백 (당시 문서 `capture-feedback.md`) 참조.
 
 
 ## Scene preparation and local devices

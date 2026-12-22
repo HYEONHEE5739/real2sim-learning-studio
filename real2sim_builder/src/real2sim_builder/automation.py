@@ -5,7 +5,7 @@ review and durable visual evidence share one resumable loop. Current
 Scenes, measured inputs and prior exports remain protected.
 """
 from scene_contract.naming import numbered_path
-from .files import CATALOG_ERRORS,catalog_rows,digest,read,relocated_export_path,write,sha
+from .files import CATALOG_ERRORS,catalog_rows,digest,read,write,sha
 from .candidate import Candidate,exclusive,source_revision_at_current_path
 import copy
 
@@ -47,12 +47,9 @@ def reconstruct(project, *, candidate, config=None, scene_state=None, recover_fr
         if binding := source.get('robot_rig'):
             configured['robot_rig'] = copy.deepcopy(binding)
     binding = configured.get('robot_rig')
-    if (not resume_workspace and isinstance(binding, dict) and binding.get('sha256')
-            and not (project.root / binding['path']).exists()):
-        from os.path import relpath
+    if not resume_workspace and isinstance(binding, dict):
         from .evidence import resolve_robot_rig_manifest
-        resolved = resolve_robot_rig_manifest(project, binding['path'], binding['sha256'])
-        binding['path'] = relpath(resolved, project.root)
+        resolve_robot_rig_manifest(project, binding['path'], binding.get('sha256'))
     if scene_state is not None:configured['scene_state_id']=scene_state
     # Historical Runtime configuration is not an Agent execution input.
     configured.pop('runtimes',None)
@@ -104,7 +101,8 @@ def run_scene_agent(project, *, candidate, config, scene_state=None, refit_only=
                 raise ValueError('Project exports must be a local directory')
             registered = {row['revision']: (project.root / row['path']).resolve()
                           for row in catalog_rows(read(project.root / 'project.yaml'), 'execution_packages')
-                          if isinstance(row.get('revision'), str) and isinstance(row.get('path'), str)}
+                          if isinstance(row.get('revision'), str) and isinstance(row.get('path'), str)
+                          and (project.root / row['path']).is_dir()}
             suffix = 1
             while True:
                 revision = stem if suffix == 1 else f'{stem}-{suffix:02d}'
@@ -124,6 +122,8 @@ def run_scene_agent(project, *, candidate, config, scene_state=None, refit_only=
                     except (*CATALOG_ERRORS, RuntimeError):
                         pass
                 if recorded is None and not (destination.exists() or destination.is_symlink()):
+                    # Scene Prepare estimates the initial Scene. Joint offsets come
+                    # only from a separately recorded, synchronized Real/Sim session.
                     identity = export_revision(project, destination=destination, candidate=selected.name,
                         revision=revision, allow_unvalidated=True, required_files=required, native_options=native,
                         structural_draft=structural)
@@ -484,7 +484,7 @@ def _initial_alignment_base(project, name):
     if receipt:
         from .export import verify_package
         from dataclasses import asdict
-        folder=relocated_export_path(Path(receipt['path'])).resolve()
+        folder=Path(receipt['path']).resolve()
         if folder.parent not in ((owner.root/'exports').resolve(), (project.root/'exports').resolve()):
             raise ValueError('Agent Review Package is outside the Project export directories')
         package=verify_package(folder)
@@ -745,7 +745,7 @@ def refit_pairs(project, *, candidate, scene_state, dataset=None, config=None,
         if memo is not None:
             if hashlib.sha256(memo['text'].encode('utf-8')).hexdigest()!=memo['sha256']:raise ValueError('Reconstruction Memo SHA mismatch')
             if memo['source_identity']!=revision['identity']:return unavailable('PAIR_MEMO_SOURCE_MISMATCH',['Reconstruction Memo belongs to a different source Revision'])
-            if memo['text'].strip() or not selected.info.get('evidence_layout'):
+            if memo['text'].strip():
                 if not workspace_exists:
                     write(selected.root/'reconstruction_memo.json',memo)
                 config['reconstruction_memo']=memo

@@ -31,7 +31,7 @@ SELECTORS = {
 SCENE_STAGES = tuple(stage for stage in SELECTORS if STAGE_SPECS[stage].scene_binding)
 LABELS={'dataset':'입력 Dataset','training_config':'공식 Training JSON','policy':'Policy / Checkpoint','scene':'Scene Package (scene.json)',
         'checkpoint':'Resume Checkpoint','artifact':'업로드할 Dataset / Policy',
-        'device_profile':'Follower 장치 Profile','calibration_profile':'Precision Profile','camera_config':'Camera 설정'}
+        'device_profile':'Follower 장치 Profile','calibration_profile':'하드웨어 캘리브레이션','camera_config':'Camera 설정'}
 
 
 _STATE_TEXT = {'missing': '● 미선택', 'ready': '✓', 'optional': '○ 선택'}
@@ -188,7 +188,7 @@ class RecipeSettingsPanel(QWidget):
         self.calibration_options = []
 
     def add_calibration_inputs(self):
-        for key, label in (('calibration_configuration', '관절 보정'), ('p2_configuration', 'Sim / Real 오차 보정')):
+        for key, label in (('calibration_configuration', '하드웨어 캘리브레이션'), ('p2_configuration', 'Real/Sim 보정 캘리브레이션')):
             combo = _SceneCombo()
             combo.setAccessibleName(label)
             combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
@@ -211,13 +211,17 @@ class RecipeSettingsPanel(QWidget):
                 inputs[key] = value
             else:
                 inputs.pop(key, None)
-            data.setdefault('execution', {})['device_effective_enabled'] = bool(inputs.get('p2_configuration'))
+            execution = data.setdefault('execution', {})
+            if key == 'p2_configuration':
+                execution['device_effective_enabled'] = value is not False
+            else:
+                execution.setdefault('device_effective_enabled', True)
         try:
             self.editor.update(edit)
         except (ValueError, TypeError, AttributeError, yaml.YAMLError) as error:
             self.error.emit('YAML을 먼저 수정하세요. ' + str(error))
 
-    def sync_calibration(self, inputs):
+    def sync_calibration(self, inputs, execution):
         direct = bool(inputs.get('calibration_configuration'))
         base = self.editor.path.parent if self.editor.path else self.directory
         for key, combo in self.calibration_choices.items():
@@ -228,14 +232,17 @@ class RecipeSettingsPanel(QWidget):
             missing = path and not any(v == path for _, v in options)
             if missing:
                 options.append((f'확인 필요 · {Path(path).parent.name}', path))
-            default = ('적용 안 함' if direct else '관절 보정 선택 후 지정') if p2 else '기존 입력 사용'
+            default = 'Scene 보정 자동 선택' if p2 else '기존 입력 사용'
+            if p2 and direct:
+                options.append(('끄기', False))
             options.insert(0, (default, None))
             if options != [(combo.itemText(i), combo.itemData(i)) for i in range(combo.count())]:
                 combo.clear()
                 for title, item in options:
                     combo.addItem(title, item)
-            combo.setCurrentIndex(combo.findData(path) if path else 0)
-            combo.setToolTip(path or default)
+            off = p2 and direct and execution.get('device_effective_enabled') is False
+            combo.setCurrentIndex(len(options)-1 if off else combo.findData(path) if path else 0)
+            combo.setToolTip('끄기' if off else path or default)
             combo.setEnabled(not p2 or direct)
             self.field_state(combo, 'missing' if missing else 'ready' if path else 'optional')
 
@@ -295,6 +302,21 @@ class RecipeSettingsPanel(QWidget):
         button.setToolTip(reason)
         if not active and reason and not state.text():
             state.setText(reason)
+
+    def choose_script_target(self, stage, dialog):
+        parent = dialog or (self.yaml_dialog if self.yaml_dialog.isVisible() else self)
+        initial = self.editor.path or self.directory / (stage + '.yaml')
+        name, _ = QFileDialog.getSaveFileName(parent, 'Script 저장 및 적용', str(initial), 'YAML (*.yaml *.yml)')
+        if not name:
+            return None
+        target = Path(name).absolute()
+        if not target.suffix:
+            target = target.with_suffix('.yaml')
+        if target.suffix.lower() not in ('.yaml', '.yml'):
+            raise ValueError('YAML 파일로 저장하세요.')
+        # Do this before rebasing paths or changing any selections in the buffer.
+        self.editor.check_save_target(target, workspace=self.workspace)
+        return target
 
     def bind_script_inputs(self, data, base):
         normalize_recipe_options(data)
@@ -655,7 +677,7 @@ class PipelineSettings(RecipeSettingsPanel):
             if active:
                 required.add(active)
         elif self.stage == 'real_evaluation':
-            self.sync_calibration(inputs)
+            self.sync_calibration(inputs, execution)
             required.update(('scene', 'calibration_profile', 'camera_config'))
         for key,button in self.selectors.items():
             if key in ('device_profile', 'calibration_profile', 'camera_config'):
@@ -1031,17 +1053,12 @@ class PipelineSettings(RecipeSettingsPanel):
         if not self.isEnabled():self.error.emit('현재 실행이 끝난 뒤 저장하세요.');return
         try:
             data=self.editor.data();self.validate_stage(data)
-            parent = dialog or (self.yaml_dialog if self.yaml_dialog.isVisible() else self)
-            target,_=QFileDialog.getSaveFileName(parent,'Script 저장 및 적용',str(self.editor.path or self.directory/(self.stage+'.yaml')),'YAML (*.yaml *.yml)')
-            if not target:return
-            path=Path(target).resolve()
-            if not path.suffix:path=path.with_suffix('.yaml')
-            if path.suffix.lower()not in('.yaml','.yml'):raise ValueError('YAML 파일로 저장하세요.')
-            if any(path.is_relative_to(self.workspace/name)for name in ('scenes','devices','runtime','.assets')):raise ValueError('Script는 자산 폴더 대신 scripts에 저장하세요.')
+            path = self.choose_script_target(self.stage, dialog)
+            if not path:return
             row = self.selected_revision() if self.scene is not None else None
             inputs = data.get('inputs', {})
             pin = row and isinstance(inputs.get('scene'), str) and inputs['scene'] and not inputs.get('scene_revision') and (
-                str((self.base()/inputs['scene']).resolve()) in (row['project'], row['scene'], row.get('previous_scene')))
+                str((self.base()/inputs['scene']).resolve()) in (row['project'], row['scene']))
             if pin:
                 inputs['scene_revision'] = row['revision']
                 if str((self.base()/inputs['scene']).resolve()) == row['project']:

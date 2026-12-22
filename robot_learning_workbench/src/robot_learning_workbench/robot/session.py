@@ -34,7 +34,7 @@ class HardwareSession:
         self.teleoperation=None;self.control=None;self.observation_tick=0
         if 'leader'in devices:
             self.teleoperation = Teleoperation(devices['leader'], devices['follower'], model_bounds=bounds,
-                                              session_id=self.session_id, device_source=opts['device_source'])
+                                              session_id=self.session_id, device_source=opts['device_source'], plan=plan)
             self.control = TeleoperationLoop(self.teleoperation, record=self.record_enabled, cameras=cameras)
 
     @property
@@ -135,7 +135,7 @@ class HardwareSession:
                 if self.control is None:raise ValueError('Leader/Precision 구성이 필요합니다. Follower 관측과 Snapshot은 계속 사용할 수 있습니다.')
                 start_control(self,command)
             elif self.state == 'ALIGNING':
-                raise ValueError('이동 및 대기 중에는 캡처와 등록을 사용할 수 없습니다')
+                raise ValueError('저속 이동 중에는 캡처와 등록을 사용할 수 없습니다')
             elif kind in ('session_snapshot', 'session_import') and getattr(self, 'manual', False):
                 raise ValueError('일반 Teleop에서는 촬영을 사용하지 않습니다')
             elif kind=='session_snapshot':

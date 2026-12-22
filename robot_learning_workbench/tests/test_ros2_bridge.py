@@ -144,7 +144,7 @@ def _ros_episode(contract, monkeypatch, tmp_path, *, enabled, has_policy):
     ) + '<joint name="tip" type="fixed"><parent link="link_6"/><child link="tool0"/>'
         '<origin xyz="0.1 0 0"/></joint></robot>')
     urdf_hash = sha256(urdf.read_bytes()).hexdigest()
-    effective = root / 'effective_calibration.json'
+    effective = root / 'real_sim_calibration.json'
     effective.write_text(json.dumps({'profile_name': 'P2'}))
     profile_hash = sha256(effective.read_bytes()).hexdigest()
     identity = SceneIdentity('fixture', 'v1', '0' * 64)

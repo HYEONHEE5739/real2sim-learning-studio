@@ -18,7 +18,7 @@ from test_task_registry import scene
 # Fixture assets
 
 def manifest(root, rows):
-    root.mkdir()
+    root.mkdir(parents=True)
     (root/'manifest.json').write_text(json.dumps({'files':[
         {'path':name,'size_bytes':len(data),'sha256':hashlib.sha256(data).hexdigest()}
         for name,data in rows.items()]}))
@@ -42,28 +42,33 @@ def test_wrong_original_hash_cannot_partially_restore_a_fixture(tmp_path):
 
 # Real sim setup
 
-def test_scene_catalog_ignores_malformed_previous_path_without_changing_registration(tmp_path):
+def test_deleted_revision_does_not_lock_scene_selection(tmp_path):
     from robot_learning_workbench.scene_preparation import execution_scenes
 
     project = Project.create(tmp_path / 'scenes', 'Versions')
     records = []
-    for revision, former in [('v1', 123), ('v2', 'exports/original')]:
+    for revision in ('v1','v2'):
         root = project.root / 'exports' / revision
         data = json.dumps(dict(scene_id='example', revision=revision, engines={})).encode()
         manifest(root, {'scene.json': data})
         (root / 'scene.json').write_bytes(data)
         records.append(dict(scene_id='example', revision=revision, path='exports/' + revision,
-                            manifest_sha256=sha(root / 'manifest.json'), previous_path=former))
+                            manifest_sha256=sha(root / 'manifest.json')))
     index = project.root / 'project.yaml'
     write(index, {**project.info, 'execution_packages': records})
     before = index.read_bytes()
     first, second = execution_scenes(tmp_path)['scenes']
-    assert first['revision'] == 'v1' and first['valid'] and 'previous_scene' not in first
-    assert second['previous_scene'] == str(project.root / 'exports/original/scene.json')
+    assert first['revision'] == 'v1' and first['valid']
+    assert second['revision'] == 'v2'
+    from robot_learning_workbench.scene_preparation import scene_registration
+    (project.root / 'exports/v2').rename(tmp_path / 'removed')
+    remaining, = execution_scenes(tmp_path)['scenes']
+    assert remaining['last_registered'] == 'v1'
+    assert scene_registration(Project(project.root))['revision'] == 'v1'
     assert index.read_bytes() == before
 
 
-def test_real_sim_setup_checks_registered_manifest_before_selecting_scene(tmp_path, monkeypatch):
+def test_real_sim_setup_checks_registered_revision_before_selecting_scene(tmp_path, monkeypatch):
     from real2sim_builder.export import export_revision
     from robot_learning_workbench.robot import registration
     from test_mujoco_model import export_registration_export_project
@@ -74,34 +79,31 @@ def test_real_sim_setup_checks_registered_manifest_before_selecting_scene(tmp_pa
     info = read(p.root/'project.yaml')
     record, = info['execution_packages']
     assert record['manifest_sha256'] == sha(folder / 'manifest.json')
-    info['execution_packages'] = [{**record, 'manifest_sha256': '0'*64}]
+    info['execution_packages'] = [{**record, 'revision': 'wrong'}]
     write(p.root/'project.yaml',info)
     monkeypatch.setattr(registration, 'bound_configuration', lambda *_: pytest.fail('device lookup before manifest'))
-    with pytest.raises(ValueError, match='Registered Manifest hash changed'):
+    with pytest.raises(ValueError, match='Registered Scene identity changed'):
         real_sim_setup(workspace, p.root, folder / 'scene.json', 'mujoco')
 
-def test_missing_content_addressed_model_resolves_only_from_pinned_identical_rig(tmp_path, monkeypatch):
-    from real2sim_builder import evidence
-    from real2sim_builder.files import sha
-    from robot_learning_workbench.ui.session_operations import _resolve_device_model
+def test_missing_model_never_resolves_to_another_rig(tmp_path, monkeypatch):
+    from robot_learning_workbench.ui import session_operations
+    from robot_learning_workbench.robot.registration import bind_configuration, save_configuration
 
     project = Project.create(tmp_path/'scenes', 'Device')
     rig = tmp_path/'robot_rigs'/'camera'
-    rig.mkdir(parents=True)
     model = rig/'base.urdf'
+    rig.mkdir(parents=True)
     model.write_text('<robot name="fixture"/>')
+    missing = tmp_path/'deleted'/'assets'/sha(model)/'urdf'/'base.urdf'
     manifest = rig/'rig.yaml'
-    manifest.write_text('fixture')
-    project.info['robot_rig'] = {'path': str(manifest), 'sha256': sha(manifest)}
-    monkeypatch.setattr(evidence, 'load_robot_rig', lambda path: {
-        'source_robot': model.name, 'source_robot_sha256': sha(model)})
-    old_path = str(tmp_path/'deleted'/'assets'/sha(model)/'urdf'/'base.urdf')
-    assert _resolve_device_model(project, old_path) == str(model)
-    model.write_text('<robot name="different"/>')
-    assert _resolve_device_model(project, old_path) == old_path
-    manifest.write_text('different selection')
-    with pytest.raises(ValueError, match='manifest changed'):
-        _resolve_device_model(project, old_path)
+    write(manifest, {'source_robot':model.name, 'source_robot_sha256':sha(model)})
+    write(project.root/'project.yaml', dict(project.info,robot_rig={'path':str(manifest),'sha256':sha(manifest)}))
+    cfg = save_configuration(tmp_path,'memory',{'inputs':dict(robot_model=str(missing),
+        calibration_profile='profile', device_profile='device', camera_config='cameras')})
+    bind_configuration(project.root, cfg, tmp_path)
+    monkeypatch.setattr(session_operations,'resolve_registered_pose',lambda *a,**k:(model,model,None,None))
+    with pytest.raises(FileNotFoundError, match='base.urdf'):
+        real_sim_setup(tmp_path,project.root,model,'mujoco')
 
 
 # Robot rig selection
@@ -257,43 +259,6 @@ def test_rig_catalogue_isolates_deleted_corrupt_and_incomplete_versions(rig_case
         select_robot_rig(project.root,parent/'v004'/'rig.yaml')
 
 
-# Scene migration
-
-@pytest.mark.parametrize('workspace_path', ['workspace', 'alias'])
-def test_migration_owns_workspace_relative_and_symlinked_targets(tmp_path, monkeypatch, workspace_path):
-    from robot_learning_workbench.scene_migration import own_file
-
-    monkeypatch.chdir(tmp_path)
-    workspace = tmp_path / 'workspace'
-    workspace.mkdir()
-    (tmp_path / 'alias').symlink_to(workspace, target_is_directory=True)
-    source = tmp_path / 'original.txt'
-    source.write_text('measured data')
-    records = []
-    target = own_file(source, Path(workspace_path) / 'inputs/asset.txt', workspace, records)
-    assert target.read_text() == source.read_text()
-    assert target.stat().st_ino != source.stat().st_ino
-    assert records == [{'source': str(source), 'source_sha256': sha(source),
-                        'path': 'inputs/asset.txt', 'sha256': sha(source)}]
-
-def test_migration_rebuilds_project_and_owns_data_without_source_links(tmp_path):
-    from authoring_fixture import candidate_fixture
-    from robot_learning_workbench.scene_migration import migrate_authoring
-    original,c,model,mapping=candidate_fixture(tmp_path);note=original.root/'input/note.txt';note.write_text('existing measurement')
-    evidence=original.evidence;evidence['briefs']=[{'path':'input/note.txt','sha256':sha(note)}];write(original.root/'input/evidence.yaml',evidence)
-    before={str(p):sha(p)for p in original.root.rglob('*')if p.is_file()}
-    migrated=migrate_authoring(original.root,tmp_path/'new','pickplace_colorblock');new=Project(migrated['project'])
-    assert new.info['name']=='pickplace_colorblock'and new.info['id']!=original.info['id']
-    assert new.scene['objects']==original.scene['objects']and new.evidence['briefs']==original.evidence['briefs']
-    assert all(sha(p)==h for p,h in before.items())
-    assert not any(p.is_symlink()for p in new.root.rglob('*'))
-    assert (new.root/'input/note.txt').stat().st_ino!=note.stat().st_ino
-    assert list((new.root/'scratch/agent').glob('*/candidate_scene.yaml'))
-    import shutil
-    shutil.rmtree(original.root);assert read(new.root/'input/note.txt')=='existing measurement'
-    from real2sim_builder.scene import validate
-    validate(new.scene,new.root,complete=True)
-
 def test_optional_urdf_import_copies_mesh_closure_and_missing_mesh_is_explicit(tmp_path):
     from robot_learning_workbench.scene_preparation import create_scene,save_inputs,scene_details
     p=create_scene(tmp_path/'workspace','URDF only');mesh=tmp_path/'mesh.stl';mesh.write_bytes(b'not decoded until geometry validation')
@@ -302,32 +267,6 @@ def test_optional_urdf_import_copies_mesh_closure_and_missing_mesh_is_explicit(t
     mesh.unlink();urdf.unlink();assert saved.is_file()
     import xml.etree.ElementTree as ET
     assert (saved.parent/ET.parse(saved).find('.//mesh').get('filename')).is_file()
-
-def test_old_package_registration_requires_native_profiles_and_preserves_original(tmp_path):
-    from robot_learning_workbench.scene_migration import register_package
-    from real2sim_builder.export import export_revision
-    from test_mujoco_model import export_registration_export_project as export_project
-    _,old=export_project(tmp_path/'old');source=old.root/'exports/review'
-    export_revision(old,destination=source,allow_unvalidated=True)
-    # Model an archived package explicitly, without changing any user package.
-    # The manifest declaration is what the import checks before copying.
-    manifest=read(source/'manifest.json');manifest['files']=[row for row in manifest['files']if row['path']!='execution_profiles.json'];write(source/'manifest.json',manifest)
-    before={str(p):sha(p)for p in source.rglob('*')if p.is_file()}
-    project=Project.create(tmp_path/'scenes','package')
-    with pytest.raises(ValueError,match='Native execution profiles'):
-        register_package(project,source,tmp_path)
-    assert before=={str(p):sha(p)for p in source.rglob('*')if p.is_file()}
-    assert not list((project.root/'exports').iterdir())
-
-def test_runtime_residual_is_removed_from_new_authoring_revisions(tmp_path):
-    from authoring_fixture import candidate_fixture
-    from robot_learning_workbench.scene_migration import migrate_authoring
-    from real2sim_builder.scene import value
-    original,c,m,mapping=candidate_fixture(tmp_path);s=original.scene;s['robot_model']['simulation_joint_offsets_rad']=value([.01]*6,'estimated',['historical only']);write(original.root/'working/current_scene.yaml',s)
-    result=migrate_authoring(original.root,tmp_path/'new','new')
-    assert 'simulation_joint_offsets_rad'not in Project(result['project']).scene['robot_model']
-    archive=read(Path(result['project'])/'input/migration/source-scene.yaml');assert archive['robot_model']['simulation_joint_offsets_rad']==s['robot_model']['simulation_joint_offsets_rad']
-
 
 # Scene preparation
 

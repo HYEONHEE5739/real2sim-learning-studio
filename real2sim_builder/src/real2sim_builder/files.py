@@ -76,46 +76,6 @@ def sha(path):
     return digest.hexdigest()
 
 
-def relocated_export_path(path):
-    """Resolve the former location of an identity-preserving Project export move."""
-    path = Path(path)
-    parts = path.parts
-    if 'scratch' not in parts:
-        return path
-    for index in range(len(parts) - 4):
-        if parts[index:index + 2] == ('scratch', 'agent') and parts[index + 3] == 'exports':
-            break
-    else:
-        return path
-    root = Path(*parts[:index])
-    index_path = root / 'project.yaml'
-    if not index_path.is_file():
-        return path
-    former = Path(*parts[index:index + 5]).as_posix()
-    matches = [row for row in catalog_rows(read(index_path), 'execution_packages')
-               if row.get('previous_path') == former]
-    if not matches:
-        return path
-    if len(matches) != 1:
-        raise ValueError('Ambiguous relocated Scene Package: ' + former)
-    row = matches[0]
-    revision, stored_path = row.get('revision'), row.get('path')
-    if (not isinstance(revision, str) or revision in ('', '.', '..') or Path(revision).name != revision
-            or '\\' in revision or '\0' in revision or not isinstance(stored_path, str)
-            or Path(stored_path).parts != ('exports', revision)):
-        raise ValueError('Relocated Scene Package requires an export directory and revision name: ' + former)
-    current = root / stored_path
-    if (current.is_symlink()
-            or current.parent.resolve() != root.resolve() / 'exports'
-            or sha(current / 'manifest.json') != row['manifest_sha256']):
-        raise ValueError('Relocated Scene Package identity changed: ' + former)
-    target = current.joinpath(*parts[index + 5:])
-    if not target.resolve().is_relative_to(current.resolve()):
-        raise ValueError('Relocated Scene path escapes its package: ' + former)
-    return target
-
-
-
 def digest(value, *, compact=True, allow_nan=False):
     """SHA-256 with the JSON encoding pinned by the owning artifact format."""
     separators = (',', ':') if compact else None
@@ -155,23 +115,13 @@ def evidence_member(candidate, reference):
     return path
 
 
-def frozen_project_path(inputs, *, new=False):
-    """Resolve the portable Project while preserving its workspace depth."""
-    current = inputs / 'project/root'
-    if new or current.exists() or current.parent.is_symlink():
-        return evidence_path(inputs, current)
-    return evidence_path(inputs, 'scenes/experiment')
+def frozen_project_path(inputs):
+    return evidence_path(inputs, 'project/root')
 
 
 def comparison_png(folder, name):
-    """Read a canonical comparison image or a historical filename."""
-    aliases = {'diff': 'difference', 'outline': 'silhouette_overlay'}
-    for stem in (name, aliases.get(name)):
-        if stem:
-            path = folder / (stem + '.png')
-            if path.is_file() and not path.is_symlink():
-                return path
-    return None
+    path = folder / (name + '.png')
+    return path if path.is_file() and not path.is_symlink() else None
 
 
 COMPARISON_SCHEMA = 'real2sim.comparison-assets/1'
@@ -192,11 +142,8 @@ def checkpoint_roots(candidate):
     return (candidate / 'checkpoints', candidate / 'fitting/checkpoints')
 
 
-def checkpoint_member(candidate, checkpoint, manifest, name):
-    if 'schema' not in manifest:
-        return evidence_member(candidate, {
-            'path': checkpoint / 'files' / name, 'sha256': manifest['files'][name]})
-    if manifest['schema'] != CHECKPOINT_SCHEMA:
+def checkpoint_member(candidate, manifest, name):
+    if manifest.get('schema') != CHECKPOINT_SCHEMA:
         raise ValueError('Unknown fitting checkpoint schema')
     return evidence_member(candidate, manifest['files'][name])
 

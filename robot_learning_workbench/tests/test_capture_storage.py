@@ -35,7 +35,8 @@ def test_b03_stability_time_boundaries(times,stable):
     with pytest.raises(ValueError):s.add(times[-1],dict.fromkeys(JOINTS,0.))
 
 def test_b03_arm_interpolation_and_gripper_left_hold():
-    samples=[{'timestamp_ns':0,'native':dict.fromkeys(JOINTS,0.)},{'timestamp_ns':100000000,'native':{**dict.fromkeys(JOINTS,0.),'shoulder_pan':20.,'gripper':80.}}]
+    samples=[{'timestamp_ns':0,'q_measured':[0.]*6},
+             {'timestamp_ns':100000000,'q_measured':[np.deg2rad(20),0.,0.,0.,0.,np.deg2rad(80)]}]
     q=c.align_measured(samples,50000000)
     assert abs(q[0]-np.deg2rad(10))<1e-12 and q[-1]==0
     assert len(c.align_measured(samples,200000000))==6
@@ -216,7 +217,7 @@ def test_worker_capture_timing_survives_transport_and_pair(tmp_path, monkeypatch
 
     identity = {'manifest_sha256': 'a' * 64}
     view = SimpleNamespace(identity=identity, render_type='native',simulation_mode='pose')
-    monkeypatch.setattr(scene_render, 'SceneView', lambda *args: view)
+    monkeypatch.setattr(scene_render, 'SceneView', lambda *args, explicit: view)
     hashed = []
     def hash_file(path):
         hashed.append(Path(path))
@@ -364,7 +365,7 @@ def test_capture_priority_blocks_a_new_live_request_until_the_next_frozen_reques
     from robot_learning_workbench.data.native import atomic_json
     from robot_learning_workbench.robot import render_worker,scene_render,pose_render
     identity={'source':'synthetic'}
-    monkeypatch.setattr(scene_render,'SceneView',lambda *_:SimpleNamespace(identity=identity,render_type='native',simulation_mode='pose'))
+    monkeypatch.setattr(scene_render,'SceneView',lambda *_, explicit:SimpleNamespace(identity=identity,render_type='native',simulation_mode='pose'))
     atomic_json(tmp_path/'config.json',dict(engine='mujoco',scene='',settings='',mapping={},identity=identity))
     atomic_json(tmp_path/'capture.json',dict(id='pair1',q=[0.]*6,requested_ns=time.monotonic_ns()))
     atomic_json(tmp_path/'latest.json',dict(id='live1',q=[.1]*6,requested_ns=time.monotonic_ns()))
@@ -513,10 +514,11 @@ def test_scene_bound_capture_imports_into_new_builder_without_approving_calibrat
     from robot_learning_workbench.robot.calibration import mapper_from_scene
     from real2sim_builder.capture import import_session
     from real2sim_builder.project import Project
-    root=Path(__file__).resolve().parents[2]
-    scene=load_scene(root/'docs/evidence/e01-v8-collision/runspace/relocated/scene-v8-native/scene.json')
-    mapper=mapper_from_scene(scene,'follower',role='follower',phase='device_observation')
-    model=next(scene.root/f.path for f in scene.files if f.sha256==mapper.profile['urdf_sha256'] and f.path.endswith('so101_isaaclab.urdf'))
+    from authoring_fixture import observation_recipe
+    _, _, recipe = observation_recipe(tmp_path)
+    scene = load_scene(Path(recipe['inputs']['scene']))
+    mapper=mapper_from_scene(scene,'follower_mapping',role='follower',phase='device_observation')
+    model=next(scene.root/f.path for f in scene.files if f.sha256==mapper.profile['urdf_sha256'] and f.path.endswith('.urdf'))
     output=tmp_path/'capture'
     capture.save_session(output,model=model,mapping=mapper.metadata(),samples=[{'id':'s','timestamp_ns':1,'q_measured':[0.]*6}],images=[{n:np.zeros((480,640,3),np.uint8)for n in ('side','wrist')}],metadata={},scene=scene)
     project=Project.create(tmp_path/'projects','Capture import')

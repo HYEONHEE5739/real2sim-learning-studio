@@ -16,8 +16,6 @@ class Window(QMainWindow):
 
     def __init__(self,backend_python,modules,workspace):
         super().__init__()
-        from scene_contract.naming import check_storage_available
-        check_storage_available(workspace)
         from .theme import apply_style
         apply_style(self);self.setWindowTitle('Real2Sim Learning Studio');self.resize(1320,900);self.workspace=Path(workspace).resolve()
         self.closing=False
@@ -94,7 +92,7 @@ class Window(QMainWindow):
                     capture.device_state.setText('장치 구성 적용 · '+Path(result['configuration_path']).parent.name)
             except (*CATALOG_ERRORS,RuntimeError) as error:
                 capture.settings.saved_recipe=None;capture.buttons(False)
-                self.statusBar().showMessage('저장된 Precision 장치 구성을 읽을 수 없습니다 · '+str(error))
+                self.statusBar().showMessage('저장된 로봇 장치 구성을 읽을 수 없습니다 · '+str(error))
                 return
             capture.buttons(False)
             self.statusBar().showMessage('보정 저장 · 다음 연결부터 선택한 장치의 새 보정을 사용합니다.')

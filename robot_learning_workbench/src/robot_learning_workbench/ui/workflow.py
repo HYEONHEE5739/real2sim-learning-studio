@@ -212,7 +212,8 @@ class WorkflowPage(QWidget):
     def buttons(self):
         active=self.active();self.settings.set_busy(active)
         self.settings.update_start(self.start_button, self.state, active)
-        self.cancel_button.setEnabled(active and not(self.stop_requested and(self.busy or self.cancel_queued)))
+        self.cancel_button.setEnabled(active and self.operation not in ('terminal_catalog', 'terminal_hardware')
+            and not(self.stop_requested and(self.busy or self.cancel_queued)))
         if hasattr(self,'hub_actions'):self.hub_actions.setEnabled(not active)
 
     def invalidate(self):
@@ -370,7 +371,7 @@ class WorkflowPage(QWidget):
         super().hideEvent(event)
 
     def select_preview(self,index):
-        if self.handle:
+        if self.handle and not self.handle.get('archived'):
             from ..run import select_preview_env
             select_preview_env(self.handle['run_dir'],index)
         self.generations.clear()
@@ -379,6 +380,7 @@ class WorkflowPage(QWidget):
 
     def reset_frame_context(self):
         self._verified_terminal = None
+        self.compare_after_exit = False
         self.comparison_offer = None
         if getattr(self, 'followup', None) is not None:
             self.followup.hide()
@@ -533,7 +535,7 @@ class WorkflowPage(QWidget):
 
     def send_round_command(self, kind, payload=None):
         from ..run import RunHandle, send_command
-        if not self.handle or self.stop_requested or self.round_pending or not self.round_target:
+        if not self.handle or self.handle.get('archived') or self.stop_requested or self.round_pending or not self.round_target:
             return
         handle = self.handle
         command_id = uuid.uuid4().hex
@@ -552,7 +554,7 @@ class WorkflowPage(QWidget):
             self.state.setText(str(error))
 
     def command(self,kind):
-        if not self.handle or not self.active()or self.stop_requested:return
+        if not self.handle or self.handle.get('archived') or not self.active()or self.stop_requested:return
         if kind=='step'and self.pending_step_id:return
         index = self.preview_env.value()
         context = self.frame_context(index)
@@ -587,31 +589,55 @@ class WorkflowPage(QWidget):
 
     def reopen_run(self):
         if self.active():return
-        folder=QFileDialog.getExistingDirectory(self,'기존 Run 폴더 (run.json)')
+        folder=QFileDialog.getExistingDirectory(self,'저장 결과 폴더 (execution.log) 또는 실행 중인 Run 폴더')
         if not folder:return
         try:
-            from ..run import load_worker_request,read_status,saved_recipe_bytes
+            from ..run import load_worker_request,read_status,saved_recipe_bytes,snapshot_bytes
             from ..recipe import _parse_recipe
-            path=Path(folder).resolve();record=json.loads((path/'run.json').read_text());wire=load_worker_request(path);req=wire.request
-            if record['stage']!=self.stage or req.expected_stage!=self.stage:raise ValueError('현재 화면과 Run stage가 다릅니다')
-            if wire.run_id!=path.name or record['run_id']!=wire.run_id or record['request_id']!=req.request_id or wire.run_dir.resolve()!=path:raise ValueError('Run identity가 저장된 실행과 다릅니다.')
-            raw,snapshot=saved_recipe_bytes(path,req.recipe_path)
-            doc=_parse_recipe(req.recipe_path,raw,self.stage)
-            if doc.sha256!=req.expected_recipe_sha256:raise ValueError('저장된 Run Script가 변경되었습니다.')
-            if(doc.base_dir/doc.spec.output['directory']).resolve()!=req.output_path.resolve():raise ValueError('저장된 Run 출력 identity가 다릅니다.')
-            status=read_status(path)
+            from ..run_archive import read_archive
+            from ..ipc import RunStatus
+            path = Path(folder).resolve()
+            archive = read_archive(path)
+            if archive is not None:
+                if archive['stage'] != self.stage:
+                    raise ValueError('현재 화면과 저장 결과의 단계가 다릅니다.')
+                raw = snapshot_bytes(archive['saved_yaml']['recipe'])
+                doc = _parse_recipe(Path(archive['recipe_path']), raw, self.stage)
+                snapshot = path / 'execution.log'
+                status = RunStatus(archive['status'], 'terminal', archive.get('progress'), 0,
+                                   archive.get('error'), archive.get('exit_code'), archive.get('process_error'))
+                handle = dict(run_id=archive['run_id'], output_path=str(path), archived=True)
+            else:
+                record=json.loads((path/'run.json').read_text());wire=load_worker_request(path);req=wire.request
+                if record['stage']!=self.stage or req.expected_stage!=self.stage:raise ValueError('현재 화면과 Run stage가 다릅니다')
+                if wire.run_id!=path.name or record['run_id']!=wire.run_id or record['request_id']!=req.request_id or wire.run_dir.resolve()!=path:raise ValueError('Run identity가 저장된 실행과 다릅니다.')
+                raw,snapshot=saved_recipe_bytes(path,req.recipe_path)
+                doc=_parse_recipe(req.recipe_path,raw,self.stage)
+                if doc.sha256!=req.expected_recipe_sha256:raise ValueError('저장된 Run Script가 변경되었습니다.')
+                if(doc.base_dir/doc.spec.output['directory']).resolve()!=req.output_path.resolve():raise ValueError('저장된 Run 출력 identity가 다릅니다.')
+                status=read_status(path)
+                handle = dict(run_id=wire.run_id, request_id=req.request_id, run_dir=str(path),
+                              output_path=str(req.output_path))
             self.observed_status=status.status
             self.ready=None;self.stop_requested=status.phase=='stopping';self.cancel_command_id=None;self.cancel_queued=self.stop_requested
             self.settings.restore_run_script(raw,doc.base_dir,snapshot);self.sync_execution(self.editor.data())
             self.reset_frame_context()
-            self.handle={'run_id':wire.run_id,'request_id':req.request_id,'run_dir':str(path),'output_path':str(req.output_path)};self.after_seq=0;self.generations.clear()
-            self.exit_deadline=None;self.timer.start(34)
+            self.handle=handle;self.dataset_state='저장 결과' if archive is not None else '미확인'
+            self.after_seq=0;self.generations.clear()
+            self.exit_deadline=None;self.timer.stop()
             self.saved_attempt_progress = {}
             if self.loss_chart:self.loss_chart.set_output(run_result_path(self.handle))
-            self.state.setText('기존 Run · '+status.status);self.buttons();self.poll()
+            self.state.setText('기존 Run · '+status.status);self.buttons()
+            if archive is not None:
+                self.log.setPlainText(archive.get('log') or '')
+                # A saved result reuses terminal rendering without replaying IPC or polling the old worker.
+                self.poll(archive, status)
+            else:
+                self.timer.start(34)
+                self.poll()
         except Exception as error:self.state.setText(str(error))
     def active(self):
-        if self.busy or self.handle is None:return self.busy
+        if self.busy or self.handle is None or self.handle.get('archived'):return self.busy
         from ..run import read_status
         from .builder_facade import CATALOG_ERRORS
         try:
@@ -835,13 +861,21 @@ class WorkflowPage(QWidget):
                 if self.stage == 'datagen':
                     self.followup.setVisible(bool(data['inspection']['episodes']))
                 elif hasattr(self.window(), 'compare_completed'):
-                    self.window().compare_completed(self)
-            self.poll()
+                    if self.handle.get('run_dir') in self.owned_runs:
+                        # Take comparison identity from the final result, after journal cleanup.
+                        self.compare_after_exit = True
+                    else:
+                        self.window().compare_completed(self)
+            if self.handle and self.handle.get('archived'):
+                if self.stage != 'real_evaluation':
+                    self.log.appendPlainText(self.dataset_state)
+            else:
+                self.poll()
     def cancel_run(self):
         self.stop_requested=True;self.start_after_prepare=False
         if self.busy and self.operation in('prepare','start'):
             self.state.setText('취소 요청을 기억했습니다 · '+('시작 응답'if self.operation=='start'else'입력 작업 종료')+'를 기다립니다.');self.buttons();return
-        if not self.handle:return
+        if not self.handle or self.handle.get('archived'):return
         self.send_cancel();self.buttons()
 
     def send_cancel(self):
@@ -887,28 +921,33 @@ class WorkflowPage(QWidget):
             self.job_finished({'ok':False,'error':{'message':str(error)}})
             self.log.appendPlainText(self.dataset_state)
 
-    def poll(self):
-        if not self.handle:
+    def poll(self, archive=None, status=None):
+        if not self.handle or (self.handle.get('archived') and archive is None):
             self.timer.stop();return
         if self.operation in('prepare','start'):return
         from ..run import read_status,read_events
         try:
-            record=json.loads((Path(self.handle['run_dir'])/'run.json').read_text());status=read_status(self.handle['run_dir'])
-            if (record.get('run_id'), record.get('request_id')) != (self.handle['run_id'], self.handle['request_id']):
-                raise ValueError('선택한 실행 기록이 교체되었습니다.')
-            if (status.phase != 'terminal' and status.status != 'unknown'
-                    and getattr(self, '_supervised_run', None) == self.handle['run_id']
-                    and time.monotonic_ns() - self._last_heartbeat >= 400_000_000):
-                from ..run import RunHandle, touch_session
-                self._last_heartbeat = time.monotonic_ns()
-                touch_session(RunHandle(record['run_id'], record['request_id'], Path(self.handle['run_dir'])),
-                              self._last_heartbeat)
+            if archive is not None:
+                record = archive
+                events = ()
+            else:
+                record=json.loads((Path(self.handle['run_dir'])/'run.json').read_text());status=read_status(self.handle['run_dir'])
+                if (record.get('run_id'), record.get('request_id')) != (self.handle['run_id'], self.handle['request_id']):
+                    raise ValueError('선택한 실행 기록이 교체되었습니다.')
+                if (status.phase != 'terminal' and status.status != 'unknown'
+                        and getattr(self, '_supervised_run', None) == self.handle['run_id']
+                        and time.monotonic_ns() - self._last_heartbeat >= 400_000_000):
+                    from ..run import RunHandle, touch_session
+                    self._last_heartbeat = time.monotonic_ns()
+                    touch_session(RunHandle(record['run_id'], record['request_id'], Path(self.handle['run_dir'])),
+                                  self._last_heartbeat)
+                page = read_events(self.handle['run_dir'], self.after_seq, 100)
+                self.after_seq, events = page.next_seq, page.items
             self.observed_status=status.status
             if self.loss_chart and self.loss_chart.isVisible():
                 if status.phase=='terminal' and run_result_path(self.handle) is None:self.loss_chart.set_output(None)
                 self.loss_chart.refresh(force=status.phase=='terminal')
-            page=read_events(self.handle['run_dir'],self.after_seq,100);self.after_seq=page.next_seq
-            for event in page.items:
+            for event in events:
                 payload=event['payload']
                 if event['kind']=='log':
                     self.log.appendPlainText(payload.get('message',''))
@@ -967,9 +1006,6 @@ class WorkflowPage(QWidget):
                 self.cancel_button.setEnabled(False)
                 if expert:
                     self.show_expert_controls({}, False)
-                if status.status=='unknown' and self.handle['run_dir'] in self.owned_runs:
-                    import shutil
-                    shutil.rmtree(Path(self.handle['run_dir'])/'preview',ignore_errors=True)
                 if not getattr(self.window(),'closing',False):
                     self.verify_terminal_output()
                 if getattr(self,'_preview_terminal_cleared',None)!=self.handle['run_id']:
@@ -993,13 +1029,25 @@ class WorkflowPage(QWidget):
                 if outcome['process_error']:text+=' · '+outcome['process_error']['message']
                 self.state.setText(text);self.buttons()
                 if self.stage=='train':self.show_training_result()
-                if self.after_seq >= status.last_event_seq or not page.items:
+                if archive is not None:
+                    return
+                if self.after_seq >= status.last_event_seq or not events:
                     if exit_record_pending(self.handle['run_dir'], status):
                         if self.exit_deadline is None:self.exit_deadline=time.monotonic()+5
                         if time.monotonic()<self.exit_deadline:
                             if self.timer.interval()!=250:self.timer.start(250)
                             return
                     self.timer.stop()
+                    folder = self.handle['run_dir']
+                    if (not self.busy and status.exit_code is not None and outcome['worker_finished']
+                            and self.after_seq >= status.last_event_seq and folder in self.owned_runs):
+                        from ..run_archive import compact_run
+                        if compact_run(self.handle, self.after_seq):
+                            self.handle['archived'] = True
+                            self.owned_runs.discard(folder)
+                    if self.compare_after_exit:
+                        self.compare_after_exit = False
+                        self.window().compare_completed(self)
                 return
             if getattr(self,'_preview_selected',None)!=(self.handle['run_id'],self.preview_env.value()) and (Path(self.handle['run_dir'])/'preview').is_dir():
                 self.select_preview(self.preview_env.value());self._preview_selected=(self.handle['run_id'],self.preview_env.value())

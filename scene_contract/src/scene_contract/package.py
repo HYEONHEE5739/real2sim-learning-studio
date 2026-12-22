@@ -59,7 +59,7 @@ def _sha(value: str, field: str) -> None:
         raise SceneError("SCENE_INVALID", field, "expected lowercase SHA-256 hex")
 
 
-def verify_files(root: Path, entries: tuple[FileEntry, ...], *, _loaded=None, _retain=()):
+def verify_files(root: Path, entries: tuple[FileEntry, ...], *, _loaded=None, _retain=(), check_payloads=True):
     """Check every declared regular file. This does not parse USD/MJCF closure."""
     root = Path(root)
     loaded = {} if _loaded is None else _loaded
@@ -78,6 +78,12 @@ def verify_files(root: Path, entries: tuple[FileEntry, ...], *, _loaded=None, _r
             info = path.stat()
             if not stat.S_ISREG(info.st_mode):
                 raise SceneError("SCENE_INTEGRITY_MISMATCH", field + ".path", "expected a regular file", path)
+            if not check_payloads and item.path not in loaded and item.path not in _retain:
+                # Listing and preparing immutable simulation assets requires each
+                # declared file, not a stream through all meshes and recordings.
+                if info.st_size != item.size_bytes:
+                    raise SceneError("SCENE_INTEGRITY_MISMATCH", field, "file size mismatch", path)
+                continue
             if item.path in loaded:
                 raw, stamp = loaded[item.path]
                 if _file_stamp(info) != stamp:
@@ -543,7 +549,7 @@ def validate_scene(scene: Mapping[str, Any], calibration: Mapping[str, Any], *, 
     _bound_residuals(calibration)
 
 
-def load_scene(entry: Path, *, expected: SceneIdentity | None = None, check_evidence=True) -> ScenePackage:
+def load_scene(entry: Path, *, expected: SceneIdentity | None = None, check_evidence=True, check_payloads=True) -> ScenePackage:
     """Read an exact revision without registry lookup, fallback, engine imports or writes."""
     entry = Path(entry)
     root = entry.absolute().parent.resolve()
@@ -581,7 +587,7 @@ def load_scene(entry: Path, *, expected: SceneIdentity | None = None, check_evid
                        if isinstance(row, dict) and row.get("kind") in ("robot_residual", "encoder_mapping")
                        and isinstance(row.get("parameters_file"), str)} if isinstance(records, dict) else set()
     retained = verify_files(root, files, _loaded={entry.name: (scene_bytes, entry_stamp),
-                            calibration_name: (raw, calibration_stamp)}, _retain=parameter_files)
+                            calibration_name: (raw, calibration_stamp)}, _retain=parameter_files, check_payloads=check_payloads)
     validate_scene(scene, calibration, files=files)
     _required_references(scene, calibration, files)
     _asset_declarations(scene)

@@ -70,8 +70,9 @@ def test_alignment_edit_and_native_export_reject_alternate_geometry(tmp_path):
     from test_refit_capture_selection import _fixture
     from real2sim_builder.export import export_revision,ExportError
     from real2sim_builder.files import write
-    p,_,identity,_=_fixture(tmp_path,source_robot=True)
-    c=Candidate.create(p,'frozen',source_scene=p.scene,source_revision={'identity':identity})
+    p,package,identity,_=_fixture(tmp_path,source_robot=True)
+    c=Candidate.create(p,'frozen',source_scene=p.scene,
+                       source_revision={'identity':identity, 'path':package.relative_to(p.root).as_posix()})
     source=c.scene
     obj=next(o for o in source['objects'] if o['role']=='manipulable_object')
     for field in ('scale','vertices','collision'):

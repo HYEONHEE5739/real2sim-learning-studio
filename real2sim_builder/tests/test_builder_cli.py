@@ -27,7 +27,10 @@ def test_cli_clone_makes_explicit_editable_copy_and_original_remains_read_only(t
     from real2sim_builder.project import Project,sha
     from real2sim_builder.cli import main
     original=Project.create(tmp_path/'projects','Old project')
-    (original.root/'working/owner.json').unlink()
+    from real2sim_builder.files import write
+    state = original.state
+    state.pop('project_id')
+    write(original.root/'working/state.json', state)
     before={str(p.relative_to(original.root)):sha(p) for p in original.root.rglob('*') if p.is_file()}
     main(['clone',str(original.root),str(tmp_path/'copy')]);assert capsys.readouterr().out.strip()==str(tmp_path/'copy')
     copied=Project(tmp_path/'copy');copied.update(status='DRAFT',task='editable cloned project')

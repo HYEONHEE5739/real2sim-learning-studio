@@ -126,6 +126,10 @@ def setup_project(tmp_path, scene):
     image = tmp_path / 'image.png'
     Image.fromarray(np.full((120, 160, 3), 80, np.uint8)).save(image)
     add_image(p, image, 'side')
+    evidence = p.read_evidence(resolve=False)
+    evidence['images'][0].update(id='side_image', scene_state_id='fixture', group_id='side_pose',
+                                 camera_type='side', eligible=True)
+    p.write_evidence(evidence)
     return p
 
 def test_edit_protection_and_reject(tmp_path, scene):
@@ -366,7 +370,11 @@ def test_constraints_keep_existing_obj_mesh_only_as_visual_prior():
 
 def test_unmarked_original_projects_are_view_only_and_clone_is_explicit(tmp_path):
     from real2sim_builder.project import clone_project
-    p=Project.create(tmp_path/'projects','Original');p.save_scene(measured_scene());(p.root/'working/owner.json').unlink()
+    p=Project.create(tmp_path/'projects','Original')
+    p.save_scene(measured_scene())
+    state = p.state
+    state.pop('project_id')
+    write(p.root/'working/state.json', state)
     before={str(x.relative_to(p.root)):sha(x) for x in p.root.rglob('*') if x.is_file()}
     assert Project(p.root).read_only
     with pytest.raises(PermissionError):Project(p.root,read_only=False)
@@ -394,8 +402,11 @@ def test_read_only_candidate_direct_save_cannot_bypass_project_guard(tmp_path):
 
 def test_clone_never_treats_a_locked_project_as_a_frozen_source(tmp_path):
     from real2sim_builder.project import clone_project
-    p=Project.create(tmp_path/'source','source');p.save_scene(measured_scene());write(p.root/'working/run.lock',{'owner':'unresolved'})
-    with pytest.raises(RuntimeError):clone_project(p.root,tmp_path/'copy')
+    from real2sim_builder.candidate import exclusive
+    p=Project.create(tmp_path/'source','source')
+    p.save_scene(measured_scene())
+    with exclusive(p), pytest.raises(RuntimeError, match='active owner'):
+        clone_project(p.root,tmp_path/'copy')
     assert not (tmp_path/'copy').exists()
 
 

@@ -52,9 +52,12 @@ def test_original_rig_can_replay_only_against_its_checked_fixed_optical_derivati
     original.parent.rename(archive)
     expected = scene['robot_rig']['rig_sha256']
     assert resolve_robot_rig_manifest(project, original)==original
+    with pytest.raises(FileNotFoundError):
+        resolve_robot_rig_manifest(project, original, expected)
+    explicit = archive / 'rig.yaml'
     with pytest.raises(ValueError, match='manifest changed'):
-        resolve_robot_rig_manifest(project, original, '0'*64)
-    archived = load_robot_rig(resolve_robot_rig_manifest(project, original, expected))
+        resolve_robot_rig_manifest(project, explicit, '0'*64)
+    archived = load_robot_rig(resolve_robot_rig_manifest(project, explicit, expected))
     proof=capture.alignment_rig_binding(project,scene,manifest,source.parent,archived)
     assert proof['status']=='KINEMATICS_COMPATIBLE' and proof['camera_calibration']=='UNVERIFIED'
     for wrong in [dict(manifest, joint_units=['deg']*len(names)),

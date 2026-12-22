@@ -52,10 +52,10 @@ Precision Calibration, 명시 landmark와 카메라 보정, Teleop/Capture, Task
 
 Workbench Scene Prepare의 **Object Library · 3D 보기**는 검증된 실제 USDA의 Visual/Collision을 읽는다. Orbit(우클릭), Zoom(휠), Pan(가운데), Reset 및 버전 선택을 지원한다. 추가/버전 지정은 선택 Candidate에만 적용한다.
 
-Viewer는 PyQt6 OpenGL Depth Buffer를 사용한다. Desktop OpenGL4.1 이상/X11 등 실제 GL Context가 필요하며 QPA offscreen은 지원하지 않는다. GPU가 없는 환경에서는 명시 오류를 표시하고, 원본 USDA는 바꾸지 않는다. Texture/양면/투명 Collision 지원 범위와 실제 컵 Before/After는 [렌더링 수정 기록](../docs/cup-viewer-rendering-fix.md)을 따른다.
+Viewer는 PyQt6 OpenGL Depth Buffer를 사용한다. Desktop OpenGL4.1 이상/X11 등 실제 GL Context가 필요하며 QPA offscreen은 지원하지 않는다. GPU가 없는 환경에서는 명시 오류를 표시하고, 원본 USDA는 바꾸지 않는다.
 
-기본 표시 설정은 **Visual100% / Collision Front0% / Collision Hidden0%** 세 슬라이더다. Front100%/Hidden20%로 기존 X-Ray를 표시하고 두 Collision 값을0%로 돌리면 Visual Only다. Visual0%에서도 Edge 판정용 Depth는 유지한다. 청록 실선은 보이는 Collision, 주황 점선은 가려진 Collision이다. Reset은 Camera만 초기화한다. [현재 UI 사용·검증](../docs/object-library-viewer-ui.md)을 따른다.
+기본 표시 설정은 **Visual100% / Collision Front0% / Collision Hidden0%** 세 슬라이더다. Front100%/Hidden20%로 기존 X-Ray를 표시하고 두 Collision 값을0%로 돌리면 Visual Only다. Visual0%에서도 Edge 판정용 Depth는 유지한다. 청록 실선은 보이는 Collision, 주황 점선은 가려진 Collision이다. Reset은 Camera만 초기화한다.
 
-X-Ray·Feature Edges25°를 기본 방식으로 준비하고, 접힌 Advanced / Debug에서 Visible Only/All Edges/Angle·Collision Only를 사용한다. Collision Only 토글을 해제하면 기존 세 슬라이더와 표시 상태로 복귀한다. 기본 자산 정보는 크기/충돌 검증 상태이며 추가 메타데이터는 고급 영역에 있다. Feature는 기존 인접 면의 각도·Boundary·구조적 Edge와 시점 Silhouette을 사용하며 원본 Asset을 바꾸지 않는다. [Feature 수학·실제 컵 비교](../docs/object-library-wireframe-readability.md)를 따른다.
+X-Ray·Feature Edges25°를 기본 방식으로 준비하고, 접힌 Advanced / Debug에서 Visible Only/All Edges/Angle·Collision Only를 사용한다. Collision Only 토글을 해제하면 기존 세 슬라이더와 표시 상태로 복귀한다. 기본 자산 정보는 크기/충돌 검증 상태이며 추가 메타데이터는 고급 영역에 있다. Feature는 기존 인접 면의 각도·Boundary·구조적 Edge와 시점 Silhouette을 사용하며 원본 Asset을 바꾸지 않는다.
 
-Real/Sim 정합의 두 진입점과 Capture 선택 기준은 UI 안내에 있다. [Auto Reconstruction UI](../docs/auto-reconstruction-ui.md)
+Real/Sim 정합의 두 진입점과 Capture 선택 기준은 UI 안내에 있다. [Scene 제작과 검토](../docs/builder-scene-guide.md)

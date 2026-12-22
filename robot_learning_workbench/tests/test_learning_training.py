@@ -16,7 +16,8 @@ from robot_learning_workbench.learning.train import freeze_inputs, training_comm
 from robot_learning_workbench.learning.validate import evaluate
 from robot_learning_workbench.recipe import prepare_recipe, read_recipe
 from robot_learning_workbench.ui.operations import execute
-from test_learning_policy import MODEL, official, VAL, validation
+from checkpoint_fixture import official_checkpoint, official_datasets
+from test_learning_policy import official, validation
 from types import SimpleNamespace
 
 
@@ -460,14 +461,12 @@ def test_resume_rejects_real_semantic_changes_before_freezing(tmp_path,training_
     assert not Path(new['output_dir']).exists()
     assert not Path(new['output_dir']+'.resume-input').exists()
 
-def test_finetune_official_defaults_and_legacy_checkpoint_read_compatibility(tmp_path,training_data,monkeypatch):
+def test_finetune_and_resume_use_saved_resolved_configuration(tmp_path,training_data,monkeypatch):
     requested=_ui_config(training_data,tmp_path/'scratch')
     scratch=_official_validate(requested,tmp_path/'input/train_config.json',monkeypatch)
     checkpoint=_tiny_checkpoint(tmp_path/'closed/000001',scratch)
     old=seal_checkpoint(checkpoint,dataset=training_data,config=requested,recipe_sha256='8'*64)
-    # A real version1 record with no new optional fields remains readable.
-    old.pop('resolved_config',None)
-    (checkpoint/'workbench-checkpoint.json').write_text(json.dumps(old))
+    assert old['resolved_config']
     assert checkpoint_record(checkpoint)==old
     new=copy.deepcopy(requested);new['output_dir']=str(tmp_path/'finetune')
     new['policy']['pretrained_path']=str(checkpoint/'pretrained_model')
@@ -477,8 +476,7 @@ def test_finetune_official_defaults_and_legacy_checkpoint_read_compatibility(tmp
     resolved=_official_validate(raw,tmp_path/'finetune-input/train_config.json',monkeypatch)
     sealed=_tiny_checkpoint(tmp_path/'finetune/checkpoints/000001',resolved)
     assert seal_checkpoint(sealed,dataset=training_data,config=raw,recipe_sha256='9'*64)['complete']
-    # The same legacy parent can still Resume into an independent output.
-    new=copy.deepcopy(requested);new.update(resume=True,steps=4,output_dir=str(tmp_path/'resume-legacy'))
+    new=copy.deepcopy(requested);new.update(resume=True,steps=4,output_dir=str(tmp_path/'resume-scratch'))
     argv,_=training_command(_plan(tmp_path,new,mode='resume',checkpoint=checkpoint))
     assert '--resume=true'in argv
 
@@ -649,6 +647,8 @@ def test_experiment_manifest_tracks_checkpoint_lineage_and_actual_calibration(tm
         path = train_dir / 'checkpoints' / str(step)
         path.mkdir(parents=True)
         checkpoints.append({'step': step, 'path': str(path)})
+    record = {'dataset_identity': vars(dataset.identity), 'step': 20}
+    checkpoints[-1]['sha256'] = native.digest(record)
     train_plan = SimpleNamespace(stage='train', engine=None, output_path=train_dir, scene_identity=None,
                                  resolved_inputs={}, input_documents={}, effective_settings={'execution': {}})
     write_experiment_manifest(train_plan, dataset=dataset, training_config={'seed': 37, 'policy': {'type': 'act'}},
@@ -660,7 +660,7 @@ def test_experiment_manifest_tracks_checkpoint_lineage_and_actual_calibration(tm
     assert training['calibration_profile']['sha256'] == 'b'*64
     assert training['seed'] == 37
     assert training['previous_checkpoint'] == checkpoints[0]['path']
-    assert len(training['git_commit']) == 40 and len(training['config_hash']) == 64
+    assert 'git_commit' not in training and 'code_identity' not in training and len(training['config_hash']) == 64
 
     eval_dir = tmp_path / 'eval'
     eval_dir.mkdir()
@@ -669,7 +669,6 @@ def test_experiment_manifest_tracks_checkpoint_lineage_and_actual_calibration(tm
                                  resolved_inputs={'policy': {'path': checkpoints[1]['path']}},
                                  input_documents={'policy_config': {'type': 'act'}},
                                  effective_settings={'execution': {'mode': 'observe_only'}})
-    record = {'dataset_identity': vars(dataset.identity), 'step': 20}
     write_experiment_manifest(evaluation, policy_record=record,
                               correction={'profile_name': 'P2', 'sha256': 'c'*64, 'enabled': True, 'source': 'scene'})
     result = json.loads((eval_dir / 'experiment_manifest.json').read_text())
@@ -690,11 +689,11 @@ def test_dataset_scene_calibration_requires_matching_manifest(tmp_path, monkeypa
     published = root/'scene'
     published.mkdir(parents=True)
     raw = b'{"profile_name": "P2"}'
-    (published/'effective_calibration.json').write_bytes(raw)
+    (published/'real_sim_calibration.json').write_bytes(raw)
     Identity = namedtuple('Identity', 'scene_id revision manifest_sha256')
     identity = Identity('studio-project', 'rev-one', 'a'*64)
     package = SimpleNamespace(root=published, identity=identity,
-                              files=[SimpleNamespace(path='effective_calibration.json', sha256=sha256(raw).hexdigest())])
+                              files=[SimpleNamespace(path='real_sim_calibration.json', sha256=sha256(raw).hexdigest())])
     project = SimpleNamespace(info={'id': identity.scene_id})
     monkeypatch.setattr(scene_preparation, 'catalog_projects', lambda path: [project] if path == root else [])
     monkeypatch.setattr(scene_preparation, 'scene_registration', lambda *_: {'manifest_sha256': identity.manifest_sha256})
@@ -716,7 +715,7 @@ def test_dataset_scene_calibration_requires_matching_manifest(tmp_path, monkeypa
 
 @pytest.mark.parametrize('declared',[False,True])
 def test_external_validation_separates_numerical_metrics_from_control_approval(tmp_path,declared):
-    meaning=control_contract(load_catalog(VAL)) if declared else None
+    meaning=control_contract(load_catalog(official_datasets()['val'])) if declared else None
     p=validation(tmp_path,official(tmp_path),meaning)
     assert evaluate(p,events=lambda _:None,commands=lambda:()).status=='completed'
     report=json.loads((p.output_path/'validation.json').read_text())
@@ -726,7 +725,7 @@ def test_external_validation_separates_numerical_metrics_from_control_approval(t
 
 @pytest.mark.parametrize('bad',['unit','order','feature'])
 def test_inconsistent_declared_meaning_or_feature_is_rejected(tmp_path,monkeypatch,bad):
-    meaning=control_contract(load_catalog(VAL))
+    meaning=control_contract(load_catalog(official_datasets()['val']))
     if bad=='unit':meaning['action']['units']=['degree']*6
     if bad=='order':meaning['joint_order'].reverse()
     if bad=='feature':
@@ -734,7 +733,7 @@ def test_inconsistent_declared_meaning_or_feature_is_rejected(tmp_path,monkeypat
         from lerobot.policies import factory
         from types import SimpleNamespace
         from robot_learning_workbench.learning import validate
-        cfg=PreTrainedConfig.from_pretrained(MODEL/'pretrained_model',local_files_only=True)
+        cfg=PreTrainedConfig.from_pretrained(official_checkpoint()/'pretrained_model',local_files_only=True)
         cfg.input_features['observation.state'].shape=(7,)
         monkeypatch.setattr(validate,'load_policy',lambda *a,**kw:(SimpleNamespace(config=cfg),None,None,{'external_official':True,'control_contract':None,'step':None}))
     p=validation(tmp_path,official(tmp_path),meaning)
@@ -749,11 +748,11 @@ def test_simulation_binding_stays_stricter_than_offline_comparison(tmp_path,monk
     from lerobot.policies import factory
     from robot_learning_workbench.learning import policy
     from test_learning_policy import ROOT
-    cfg=PreTrainedConfig.from_pretrained(MODEL/'pretrained_model',local_files_only=True)
+    cfg=PreTrainedConfig.from_pretrained(official_checkpoint()/'pretrained_model',local_files_only=True)
     if case=='delta':cfg.use_delta_joint_actions_aloha=True
     monkeypatch.setattr(policy,'load_policy',lambda *a,**kw:(NS(config=cfg),None,None,{'external_official':True,'control_contract':None}))
-    meaning=control_contract(load_catalog(VAL));model=meaning['robot_model_sha256']
-    scene=load_scene(ROOT/'docs/evidence/e01-v8-collision/runspace/relocated/scene-v8-native/scene.json')
+    meaning=control_contract(load_catalog(official_datasets()['val']));model=meaning['robot_model_sha256']
+    scene=NS(calibration={'records':{}})
     if case=='degree':meaning['action']['units']=['degree']*6
     if case=='order':meaning['joint_order'].reverse()
     p=NS(stage='simulation_evaluation',resolved_inputs={'policy':{'path':'controlled official fixture'}},input_documents={} if case=='absent' else {'policy_contract':meaning},scene=scene,scene_identity=meaning['scene_identity'],effective_settings={'execution':{}})
@@ -767,7 +766,7 @@ def test_simulation_binding_stays_stricter_than_offline_comparison(tmp_path,monk
 ROOT=Path(__file__).resolve().parents[2]
 
 def config(output):
-    return dict(dataset={'repo_id':'workbench/native','root':str(ROOT/'docs/evidence/l03-lerobot/outputs-final/train'),'video_backend':'pyav','use_imagenet_stats':False},output_dir=str(output),policy={'type':'act','device':'cuda','push_to_hub':False,'pretrained_backbone_weights':None},steps=2,batch_size=1,num_workers=0,eval_freq=0,log_freq=1,save_freq=1,wandb={'enable':False})
+    return dict(dataset={'repo_id':'workbench/native','root':str(official_datasets()['train']),'video_backend':'pyav','use_imagenet_stats':False},output_dir=str(output),policy={'type':'act','device':'cuda','push_to_hub':False,'pretrained_backbone_weights':None},steps=2,batch_size=1,num_workers=0,eval_freq=0,log_freq=1,save_freq=1,wandb={'enable':False})
 
 def test_training_plan_is_official_and_refuses_side_effecting_options(tmp_path):
     from robot_learning_workbench.learning.train import validate_config
@@ -868,7 +867,7 @@ def test_final_log_preserves_closed_checkpoint_and_frozen_config(tmp_path,monkey
     from robot_learning_workbench.learning import train as module
     from robot_learning_workbench.recipe import prepare_recipe,read_recipe
     from checkpoint_fixture import official_checkpoint
-    source=official_checkpoint(ROOT/'docs/evidence/learning-bundle/runs/act-second/checkpoints/000001')
+    source=official_checkpoint(step=1)
     cfg=json.loads((source/'workbench-checkpoint.json').read_text())['config'];cfg['output_dir']=str(tmp_path/'out');cfg['steps']=2 if nonfinite else 1
     config_file=tmp_path/'train.json';config_file.write_text(json.dumps(cfg))
     recipe=tmp_path/'r.yaml';recipe.write_text(yaml.safe_dump(dict(schema_version=1,stage='train',inputs={'dataset':cfg['dataset']['root'],'training_config':str(config_file)},execution={'mode':'scratch'},output={'directory':cfg['output_dir']})))
@@ -903,7 +902,6 @@ def test_final_log_preserves_closed_checkpoint_and_frozen_config(tmp_path,monkey
     from lerobot.policies.act.configuration_act import ACTConfig
     from lerobot.configs.train import TrainPipelineConfig
     monkeypatch.setattr(module.subprocess,'Popen',ExitedChild)
-    monkeypatch.setattr('robot_learning_workbench.learning.experiment._git_commit', lambda: 'a'*40)
     if nonfinite:
         with pytest.raises(ValueError,match='Nonfinite'):module.train(plan,events=lambda row:None,commands=lambda:())
     else:
@@ -934,6 +932,20 @@ def test_training_metrics_keep_all_rounded_log_steps(tmp_path):
     assert [row['step'] for row in rows] == list(range(200, 1601, 200))
     assert [row['loss'] for row in rows[-3:]] == [1.64, 1.48, 1.32]
 
+def test_saved_training_metrics_survive_worker_cleanup_and_ignore_stale_logs(tmp_path):
+    from robot_learning_workbench.learning.train import read_training_metrics
+
+    output = tmp_path/'run'
+    output.mkdir()
+    rows = [{'step': 10200, 'loss': .5}, {'step': 10400, 'loss': .4}]
+    (output/'training-result.json').write_text(json.dumps({'metrics': rows}))
+    assert read_training_metrics(output) == rows
+    output.with_suffix('.official.log').write_text('step:1 loss:7.5\n')
+    assert read_training_metrics(output) == rows
+    (output/'training-result.json').unlink()
+    (output/'execution.log').write_text('{"schema":"studio.execution/1","status":"cancelled"}')
+    assert read_training_metrics(output) == []
+
 def test_resumed_training_metrics_use_frozen_checkpoint_step(tmp_path):
     import json
     from robot_learning_workbench.learning.train import read_training_metrics
@@ -961,13 +973,11 @@ def test_known_bad_control_meaning_rejected_before_official_training(tmp_path):
 
 # Offline validation
 
-OFFLINE_VALIDATION_ROOT=Path(__file__).resolve().parents[2]
-
 def test_validation_rejects_training_dataset_overlap_before_output(tmp_path):
     from robot_learning_workbench.recipe import read_recipe,prepare_recipe
     from robot_learning_workbench.learning.validate import evaluate
-    source=OFFLINE_VALIDATION_ROOT/'docs/evidence/learning-bundle';p=tmp_path/'v.yaml'
-    p.write_text(yaml.safe_dump(dict(schema_version=1,stage='offline_validation',inputs={'dataset':str(OFFLINE_VALIDATION_ROOT/'docs/evidence/l03-lerobot/outputs-final/train'),'policy':str(source/'runs/act-second/checkpoints/000002/pretrained_model')},execution={'batch_size':1,'max_batches':1},output={'directory':str(tmp_path/'out')})))
+    p=tmp_path/'v.yaml'
+    p.write_text(yaml.safe_dump(dict(schema_version=1,stage='offline_validation',inputs={'dataset':str(official_datasets()['train']),'policy':str(official_checkpoint()/'pretrained_model')},execution={'batch_size':1,'max_batches':1},output={'directory':str(tmp_path/'out')})))
     with pytest.raises(ValueError):evaluate(prepare_recipe(read_recipe(p)),events=lambda row:None,commands=lambda:())
     assert not (tmp_path/'out').exists()
 
@@ -992,11 +1002,9 @@ def test_changed_training_metadata_is_rejected_before_leakage_claim(tmp_path,mon
 
 # Training resume
 
-TRAINING_RESUME_ROOT=Path(__file__).resolve().parents[2]
-
 def test_closed_official_resume_prepares_new_output_with_explicit_checkpoint(tmp_path):
     from checkpoint_fixture import official_checkpoint
-    checkpoint=official_checkpoint(TRAINING_RESUME_ROOT/'docs/evidence/learning-bundle/runs/act-second/checkpoints/000002')
+    checkpoint=official_checkpoint()
     cfg=json.loads((checkpoint/'workbench-checkpoint.json').read_text())['config'];cfg.update(resume=True,steps=4,output_dir=str(tmp_path/'new'))
     c=tmp_path/'config.json';c.write_text(json.dumps(cfg));path=tmp_path/'r.yaml';path.write_text(yaml.safe_dump(dict(schema_version=1,stage='train',inputs={'dataset':cfg['dataset']['root'],'training_config':str(c),'checkpoint':str(checkpoint)},execution={'mode':'resume'},output={'directory':str(tmp_path/'new')})))
     plan=prepare_recipe(read_recipe(path))
@@ -1149,7 +1157,7 @@ def _evaluation_run(root, *, task='pick red', real=False, outcomes=('success',),
             segment.write_episode(sample, episode_id=eid)
             detail = {'task_instruction': task}
             if real:
-                detail.update(command_sent=True, policy_actions=1, joint_correction=correction)
+                detail.update(execution_mode='execute', command_sent=True, policy_actions=1, joint_correction=correction)
             segment.record_attempt(claim, status='unscored' if real else outcome,
                                    episode_id=eid, diagnostics=detail)
         segment.commit()
@@ -1352,8 +1360,8 @@ def test_comparison_protocol_distinguishes_missing_limits_and_conflicting_record
     assert 'max_frames_invalid' in issues and 'calibration_conflict' in issues
     _, issues = evaluation_protocol('real_evaluation', {'evaluation_protocol': real}, {}, [])
     assert 'calibration_unknown' in issues
-    legacy = {'task': {'name': 'placed'}, 'success': {'name': 'placed'}, 'timeout_s': None}
-    protocol, issues = evaluation_protocol('simulation_evaluation', {'evaluation_protocol': legacy}, {}, [])
+    sim = {'task': None, 'success': {'name': 'placed'}, 'timeout_s': None}
+    protocol, issues = evaluation_protocol('simulation_evaluation', {'evaluation_protocol': sim}, {}, [])
     assert not issues and protocol['task'] is None and protocol['max_steps'] == 300
     _, issues = evaluation_protocol('simulation_evaluation', {'evaluation_protocol': {'timeout_s': '3'}}, {}, [])
     assert 'timeout_s_invalid' in issues
@@ -1388,13 +1396,7 @@ def test_experiment_comparison_requires_matching_scoring_and_keeps_missing_metri
 
     runs = []
     for name, engine, successes in [('a', 'mujoco', 2), ('b', 'mujoco', 3), ('c', 'isaac', 4)]:
-        folder = tmp_path / name
-        folder.mkdir()
-        (folder / 'experiment_manifest.json').write_text(json.dumps(
-            {'stage': 'simulation_evaluation', 'engine': engine, 'scene_revision': 'r1',
-             'evaluation_protocol': {'task': 'red to cup', 'layout': 'same'}}))
-        (folder / 'evaluation-summary.json').write_text(json.dumps(
-            {'attempts': 4, 'successes': successes, 'failures': 4 - successes}))
+        folder = _comparison_fixture(tmp_path/name, successes, engine=engine, task='red to cup')
         runs.append(read_experiment_run(folder))
     report = compare_experiments(runs, baseline=runs[0]['path'])
     assert report['comparisons'][0]['success_rate_delta_pp'] == 25.
@@ -1421,13 +1423,23 @@ def test_experiment_comparison_requires_matching_scoring_and_keeps_missing_metri
     assert report['comparisons'][1]['success_rate_delta_pp'] == 25.
 
 
-def _comparison_fixture(root, successes=1, **changes):
-    root.mkdir()
-    manifest = dict(stage='simulation_evaluation', engine='mujoco', scene_revision='scene',
-                    evaluation_protocol={'task': 'pick red', 'layout': 'same'})
-    (root/'experiment_manifest.json').write_text(json.dumps(manifest))
-    summary = dict(attempts=4, successes=successes, failures=1, cancelled=0)
-    (root/'evaluation-summary.json').write_text(json.dumps({**summary, **changes}))
+def _comparison_fixture(root, successes=1, *, attempts=4, cancelled=0, engine='mujoco', task='pick red', latest=None):
+    from test_native_dataset import episode
+    with native.NativeRun(root, dict(stage='simulation_evaluation', seed=1, engine=engine)) as run:
+        segment = run.segment('rollout')
+        for index in range(attempts):
+            claim = run.claim_attempt(segment)
+            status = 'success' if index < successes else 'cancelled' if index >= attempts - cancelled else 'failure'
+            eid = f'e{index}' if status != 'cancelled' else None
+            if eid:
+                sample = episode()
+                sample.success = status == 'success'
+                segment.write_episode(sample, episode_id=eid)
+            segment.record_attempt(claim, status=status, episode_id=eid,
+                                   diagnostics=latest if index == attempts - 1 else None)
+        segment.commit()
+    native.atomic_json(root/'experiment_manifest.json', dict(stage='simulation_evaluation', engine=engine,
+                       scene_revision='scene', evaluation_protocol={'task': task, 'success': {'name': 'placed'}}))
     return root
 
 
@@ -1493,7 +1505,7 @@ def test_auto_comparison_matches_parent_not_previous_path_and_pins_selection(tmp
     assert compare(baseline=picked)['report']['comparisons'][0]['success_rate_delta_pp'] == 25
     assert compare(baseline=first['current'])['report'] is None
     twin.rename(tmp_path/'old')
-    update(_comparison_fixture(twin), checkpoint_sha256='a'*64, engine='isaac')
+    update(_comparison_fixture(twin, engine='isaac'), checkpoint_sha256='a'*64)
     assert compare(baseline=picked)['status'] == 'unavailable'
     assert compare()['report']['baseline'] == str(before)
     before.rename(tmp_path/'moved')
@@ -1672,24 +1684,18 @@ def test_auto_comparison_requires_a_sealed_training_match_and_preserves_feedback
 
 
 @pytest.mark.parametrize('key,reason', [('task_instruction', 'task_conflict'), ('success_function', 'success_conflict')])
-def test_legacy_sim_summary_checks_latest_diagnostics(tmp_path, key, reason):
+def test_native_sim_checks_last_attempt_even_if_summary_disagrees(tmp_path, key, reason):
     from robot_learning_workbench.learning.experiment import compare_experiments, read_experiment_run
 
-    roots = [_comparison_fixture(tmp_path/name, n) for n, name in enumerate(('a', 'b'), 1)]
-    for root in roots:
-        path = root/'experiment_manifest.json'
-        manifest = json.loads(path.read_text())
-        manifest['evaluation_protocol']['success'] = {'name': 'placed'}
-        path.write_text(json.dumps(manifest))
-    path = roots[1]/'evaluation-summary.json'
-    summary = json.loads(path.read_text())
-    summary['latest'] = {'task_instruction': 'pick red', 'success_function': 'placed'}
+    first = _comparison_fixture(tmp_path/'first')
     for conflict in (False, True):
+        detail = {'task_instruction': 'pick red', 'success_function': 'placed'}
         if conflict:
-            summary['latest'][key] = 'different'
-        path.write_text(json.dumps(summary))
-        rows = [read_experiment_run(root) for root in roots]
-        delta, = compare_experiments(rows, baseline=str(roots[0]))['comparisons']
+            detail[key] = 'different'
+        second = _comparison_fixture(tmp_path/str(conflict), 2, latest=detail)
+        native.atomic_json(second/'evaluation-summary.json', {'attempts': 4, 'successes': 4})
+        rows = [read_experiment_run(root) for root in (first, second)]
+        delta, = compare_experiments(rows, baseline=str(first))['comparisons']
         assert rows[1]['outcomes']['success_rate'] == .5
         assert delta['success_rate_delta_pp'] == (None if conflict else 25.)
         assert (reason in delta['incomparable_conditions']) == conflict
@@ -1752,16 +1758,15 @@ def test_compare_keeps_scores_when_benchmark_is_damaged(tmp_path, capsys, benchm
     assert field in md and '미측정' in md and '25.000' in md and '50.000' in md
 
 
-@pytest.mark.parametrize('invalid', [
-    dict(successes=4, failures=3), dict(cancelled=3), dict(failures=-1),
-    dict(failures=True), dict(failure_reasons=['drop']),
-    dict(failure_reasons={'drop': 2}), dict(failure_reasons={'drop': -1}),
-])
-def test_compare_isolates_inconsistent_outcomes_including_baseline(tmp_path, capsys, invalid):
+@pytest.mark.parametrize('summary', [dict(attempts=4, successes=4), dict(attempts=4, successes=5)])
+def test_compare_isolates_orphan_summary_including_baseline(tmp_path, capsys, summary):
     from robot_learning_workbench.cli import main
 
     a = _comparison_fixture(tmp_path/'baseline')
-    b = _comparison_fixture(tmp_path/'broken', **invalid)
+    b = tmp_path/'broken'
+    b.mkdir()
+    native.atomic_json(b/'evaluation-summary.json', summary)
+    native.atomic_json(b/'experiment_manifest.json', native.read_json(a/'experiment_manifest.json'))
     c = _comparison_fixture(tmp_path/'other', 2)
     for baseline in (a, b):
         args = ['compare-runs', str(a), str(b), str(c), '--baseline', str(baseline)]
@@ -2045,16 +2050,13 @@ def test_finetune_feedback_survives_detached_checkpoint_and_blocks_only_related_
     record = checkpoint_record(detached)
     rows = []
     for name, successes in [('A', 1), ('B', 2), ('independent', 2)]:
-        path = tmp_path / name
-        path.mkdir()
+        path = _comparison_fixture(tmp_path/name, successes, attempts=2)
         plan = SimpleNamespace(stage='simulation_evaluation', engine='mujoco', output_path=path,
                                resolved_inputs={'policy': {'path': str(detached)}} if name == 'B' else {},
                                input_documents={}, scene_identity={'revision': 'scene'},
                                effective_settings={'execution': {'seed': 1, 'timeout_s': 10, 'task_instruction': 'pick'}},
                                function_bindings={'success': {'name': 'placed'}})
         write_experiment_manifest(plan, policy_record=record if name == 'B' else {})
-        (path / 'evaluation-summary.json').write_text(json.dumps(
-            {'attempts': 2, 'successes': successes, 'failures': 2 - successes}))
         row = read_experiment_run(path)
         row['conditions']['evaluation_identity'] = dict(seen, dataset_id=name)
         rows.append(row)

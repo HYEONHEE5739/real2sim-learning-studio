@@ -574,3 +574,20 @@ def test_file_based_binding_is_checked_even_after_manifest_is_recomputed(bound_p
     data=json.loads((bound_package/file).read_text());data[field]=value
     write_json(bound_package/file,data);manifest(bound_package)
     with pytest.raises(SceneError):load_scene(bound_package/"scene.json")
+
+
+def test_immutable_asset_loading_checks_presence_without_streaming_mesh(tmp_path, monkeypatch):
+    from scene_contract import package
+
+    asset = tmp_path/'robot.stl'
+    asset.write_bytes(b'asset')
+    row = entry('robot.stl')
+    monkeypatch.setattr(package, '_digest', lambda *_: pytest.fail('bulk read'))
+    verify_files(tmp_path, (row,), check_payloads=False)
+    for bad in (b'bad', None):
+        if bad is None:
+            asset.unlink()
+        else:
+            asset.write_bytes(bad)
+        with pytest.raises(SceneError):
+            verify_files(tmp_path, (row,), check_payloads=False)

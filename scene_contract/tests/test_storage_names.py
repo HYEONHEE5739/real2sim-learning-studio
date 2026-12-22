@@ -71,6 +71,24 @@ def test_readable_collisions_and_content_deduplication(tmp_path):
 
 def test_new_projects_have_readable_folders_and_independent_identity(tmp_path):
     from real2sim_builder.project import Project
-    a=Project.create(tmp_path,'Auto Version');b=Project.create(tmp_path,'Auto Version')
-    assert a.root.name=='auto-version'and b.root.name=='auto-version-2'
+    import pytest
+    import shutil
+    a = Project.create(tmp_path, 'Auto Version')
+    assert a.root.name == 'auto-version'
+    assert {p.name for p in a.root.iterdir()} == {'input', 'working', 'project.yaml'}
+    assert Project(a.root).info == a.info
+    with pytest.raises(FileExistsError, match='이미 있는 이름입니다'):
+        Project.create(tmp_path, 'Auto Version')
+    shutil.rmtree(a.root)
+    a.root.mkdir()
+    with pytest.raises(FileExistsError):
+        Project.create(tmp_path, 'auto-version')
+    a.root.rmdir()
+    a.root.touch()
+    with pytest.raises(FileExistsError):
+        Project.create(tmp_path, 'Auto Version')
+    a.root.unlink()
+    assert not (tmp_path/'auto-version-2').exists()
+    b = Project.create(tmp_path, 'Auto Version')
+    assert b.root == a.root
     assert a.info['id']!=b.info['id']and a.info['id']!=a.root.name

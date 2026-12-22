@@ -25,7 +25,7 @@ from robot_learning_workbench.robot.teleop_loop import TeleoperationLoop
 from robot_learning_workbench.ui.session_operations import real_sim_setup
 from test_calibration_contract import fake_device_inputs, OLD
 from test_device_lifecycle import robot_lifecycle_make as make
-from authoring_fixture import observation_recipe, saved_device_recipe
+from authoring_fixture import observation_recipe
 from test_runner_protocol import session_recipe
 from types import SimpleNamespace
 
@@ -89,15 +89,13 @@ def test_follower_motion_after_hold_write_prevents_torque_enable(tmp_path, monke
 R=Path(__file__).resolve().parents[2]
 
 def configured_scene(tmp_path):
-    config=saved_device_recipe(tmp_path)
-    path,project,data=observation_recipe(tmp_path,config=config)
-    stored=save_configuration(tmp_path,'Reviewed Leader and Follower',config)
-    bind_configuration(project.root,stored,tmp_path)
+    path,project,data=observation_recipe(tmp_path,with_leader=True)
+    config=yaml.safe_load((project.root/project.info['device_configuration']['path']).read_text())
     return path,project,data,config
 
 def test_real_sim_setup_preserves_reviewed_leader_mapping(tmp_path):
     _,project,data,config=configured_scene(tmp_path)
-    result=real_sim_setup(tmp_path,project.root,data['inputs']['scene'],'mujoco')['recipe']
+    result=real_sim_setup(project.workspace,project.root,data['inputs']['scene'],'mujoco')['recipe']
     for name in('leader_device_profile','leader_calibration_profile'):
         assert result['inputs'].get(name)==config['inputs'][name],f'Real/Sim discarded {name}; Leader cannot drive Follower'
     assert result['execution']==config['execution'],'Real/Sim discarded the explicitly reviewed motion limits'
@@ -279,8 +277,12 @@ def test_teleop_saturates_only_within_approved_motor_model_intersection(tmp_path
 
 # Supervised session
 
-def devices(tmp_path):
-    leader,ls,lt=make(tmp_path,'leader');follower,fs,ft=make(tmp_path,'follower')
+def devices(tmp_path, inputs=None):
+    def arm(role, prefix):
+        profile = json.loads(Path(inputs[prefix+'calibration_profile']).read_text()) if inputs else None
+        return make(tmp_path, role, profile=profile)
+    leader,ls,lt=arm('leader','leader_')
+    follower,fs,ft=arm('follower','')
     leader.read_only=True;follower.read_only=True;leader.connect();follower.connect()
     q,_=follower.read()
     ls.bus.present=leader.precision_mapper.urdf_to_raw(q)
@@ -316,6 +318,45 @@ def ui_heartbeat(timestamp_ns=None):
                 payload={'timestamp_ns': time.monotonic_ns() if timestamp_ns is None else timestamp_ns})
 
 
+def installed_plan(pair, tmp_path, monkeypatch, *, plan=None, **changes):
+    """Real URDF/mesh chain, synthetic clearance and drive ratings, no serial discovery."""
+    import xml.etree.ElementTree as ET
+    from robot_learning_workbench.recipe import _artifact
+    from robot_learning_workbench.data.io_primitives import file_sha256
+    from scene_contract.effective_calibration import _mapping_identity
+
+    if plan is None:
+        from test_calibration_contract import CURRENT
+        plan = SimpleNamespace(resolved_inputs={'robot_model':dict(path=CURRENT)}, effective_settings={'execution':{}})
+    model = Path(plan.resolved_inputs['robot_model']['path'])
+    meshes = {node.get('filename') for node in ET.parse(model).findall('.//collision/geometry/mesh')}
+    identities = {device.bus.port: {'serial': 'fixture-' + role} for role, device in pair.items()}
+    def verify(usb, port):
+        assert usb == identities[port]
+    monkeypatch.setattr('robot_learning_workbench.robot.registration.verify_serial', verify)
+    for device in pair.values():
+        device._sdk_bus = True
+        device.usb_identity = identities[device.bus.port]
+    follower = pair['follower']
+    record = dict(schema='so101.teleop-alignment/1', joint_order=list(JOINTS),
+                  inspection='Synthetic fixture only', valid_until_unix_s=time.time()+3600,
+                  guarded_empty_workspace=True, unloaded_gripper=True,
+                  follower_usb_identity=follower.usb_identity,
+                  mapping_identity=_mapping_identity(follower.precision_mapper.metadata()),
+                  urdf_sha256=file_sha256(model), mesh_sha256={s:file_sha256(model.parent/s) for s in meshes},
+                  velocity_rad_s=[.36]*6, acceleration_rad_s2=[8.]*6,
+                  tracking_error_rad=[.012]*6, settled_error_rad=[.009]*6,
+                  settled_speed_rad_s=[.025]*6, settle_s=.6, adjacent_clearance_rad=[[-3,3]]*6,
+                  table_z_m=-.1, clearance_m=.001, obstacles_m=[[[1,1,1],[2,2,2]]],
+                  tool_envelope_m=[[-.01]*3,[.01]*3])
+    record.update(changes)
+    path = tmp_path/'teleop-alignment.json'
+    path.write_text(json.dumps(record))
+    plan.resolved_inputs['teleop_alignment'] = _artifact(path)
+    plan.effective_settings['execution']['device_source'] = 'hardware'
+    return plan
+
+
 @pytest.fixture(params=['manual', 'capture', 'paired'])
 def supervised_worker(request, tmp_path, monkeypatch):
     from real2sim_builder.project import Project
@@ -326,15 +367,18 @@ def supervised_worker(request, tmp_path, monkeypatch):
     leader, follower, lt, ft, registers = devices(tmp_path)
     pair = {'leader': leader, 'follower': follower}
     bounds = {name: entry['limits'] for name, entry in follower.profile['joints'].items()}
-    execution = dict(device_source='memory', purpose=request.param, record_control=False)
+    purpose = request.param.removeprefix('installed_')
+    execution = dict(device_source='memory', purpose=purpose, record_control=False)
     plan = SimpleNamespace(output_path=tmp_path/'session', effective_settings={'execution': execution},
                            resolved_inputs={'project': {'root': Project.create(tmp_path/'projects', 'Test').root},
                                             'robot_model': {'path': CURRENT}})
-    cameras = {} if request.param == 'manual' else {
+    if purpose != request.param:
+        installed_plan(pair, tmp_path, monkeypatch, plan=plan)
+    cameras = {} if purpose == 'manual' else {
         key: SimpleNamespace(nearest=lambda **_: {'read_end': {'monotonic_ns': now[0]}}, close=lambda: None)
         for key in ('side', 'wrist')}
     events = []
-    session = (RealSimSession(plan, pair, cameras, events=events.append) if request.param == 'paired'
+    session = (RealSimSession(plan, pair, cameras, events=events.append) if purpose == 'paired'
                else HardwareSession(plan, pair, cameras, bounds, events=events.append))
     session.state = 'OBSERVING'
     try:
@@ -499,12 +543,15 @@ def test_teleoperation_requires_reviewed_precision_on_all_axes_before_actuation(
             del profile['joints']['gripper']
         else:
             profile['joints']['shoulder_pan']['status'] = 'CALIBRATED_MANUAL'
+        with pytest.raises(ValueError, match='(?i)manual sweep'):
+            PrecisionMapper(profile)
+        # A partial manual profile can be inspected, but must never authorize motion.
+        profile.pop('procedure')
         device.profile = profile
         device.precision_mapper = PrecisionMapper(profile)
         device._mapping_hash = device.precision_mapper.metadata()['sha256']
         device._bound_profile = copy.deepcopy(profile)  # Simulate connection with this partial profile.
-        assert len(control.feedback()[2]) == 6
-        with pytest.raises(Exception, match='reviewed references for all six joints'):
+        with pytest.raises(Exception, match='reviewed references for all six joints|missing measured calibration'):
             control.start(command_id='start')
         assert not control.active
         assert not any(entry.startswith('write_') for entry in (*leader_trace, *follower_trace))
@@ -641,11 +688,12 @@ def test_fresh_studio_pair_drives_memory_bus_without_native_conversion(tmp_path,
         follower.close()
 
 
-def test_teleop_gripper_matches_angle_across_different_zeros_and_travels(tmp_path):
+def test_teleop_gripper_matches_angle_across_different_homing_offsets_and_travels(tmp_path):
     control, leader, follower, lt, ft, _ = supervised_session_controller(tmp_path)
     try:
         left, right = [device.profile['joints']['gripper'] for device in (leader, follower)]
-        assert left['anchor_raw'] != right['anchor_raw']
+        assert left['anchor_raw'] == right['anchor_raw'] == 2047
+        assert left['motor']['calibration']['homing_offset'] != right['motor']['calibration']['homing_offset']
         assert len({c['range_max'] - c['range_min'] for c in
                     (left['motor']['calibration'], right['motor']['calibration'])}) == 2
         control.feedback()
@@ -658,7 +706,7 @@ def test_teleop_gripper_matches_angle_across_different_zeros_and_travels(tmp_pat
         assert row['requested_model_rad']['gripper'] == requested
         assert row['applied_model_rad'][-1] == pytest.approx(requested, abs=abs(right['rad_per_count'])/2)
         assert expected == row['sdk_goal_raw'][6] == follower.bus.goal['gripper']
-        assert expected != leader.bus.present['gripper']
+        assert expected == leader.bus.present['gripper']
         assert row['command_sent'] and control.tick()['duplicate_suppressed']
         assert ft.count('write_Goal_Position') == 2  # initial hold and one new target
     finally:
@@ -966,12 +1014,13 @@ def test_stop_keeps_out_of_range_feedback_and_preexisting_torque(tmp_path):
     try:
         control.start(command_id='start')
         start = len(trace)
-        follower.bus.present['elbow_flex'] = 3058
+        maximum = follower.profile['joints']['elbow_flex']['motor']['calibration']['range_max']
+        follower.bus.present['elbow_flex'] = maximum + 5
         stop = control.stop()
         assert stop['state'] == 'unknown' and stop['released_joints'] == []
         assert not any(item.startswith('write_') for item in trace[start:])
         assert registers['Torque_Enable'] == dict.fromkeys(JOINTS, 1)
-        assert 'elbow_flex' in stop['errors'][0] and '3058' in stop['errors'][0] and '3053' in stop['errors'][0]
+        assert 'elbow_flex' in stop['errors'][0] and str(maximum + 5) in stop['errors'][0] and str(maximum) in stop['errors'][0]
         assert stop['invalid_feedback']['elbow_flex']['margin_raw'] == -5
         with pytest.raises(DeviceError, match='elbow_flex'):
             follower.close()
@@ -1510,15 +1559,19 @@ def test_view_loss_stops_unrecorded_control_without_more_writes(tmp_path):
         follower.close()
 
 
-# Explicit slow move and independent start of live following.
+# Single request covering a fixed move and the handoff to following.
 @pytest.fixture
-def alignment_rig(tmp_path, monkeypatch):
+def alignment_rig(tmp_path, monkeypatch, request):
     from robot_learning_workbench.robot.supervised import Teleoperation
     now = [10_000_000_000]
     monkeypatch.setattr(time, 'monotonic_ns', lambda: now[0])
     leader, follower, lt, ft, registers = devices(tmp_path)
     bounds = {n: e['limits'] for n, e in follower.profile['joints'].items()}
-    c = Teleoperation(leader, follower, model_bounds=bounds, session_id='test', device_source='memory')
+    source = getattr(request, 'param', 'memory')
+    plan = None
+    if source == 'hardware':
+        plan = installed_plan(dict(leader=leader, follower=follower), tmp_path, monkeypatch)
+    c = Teleoperation(leader, follower, model_bounds=bounds, session_id='test', device_source=source, plan=plan)
     c.heartbeat(now[0])
     try:
         yield c, now, lt, ft, registers
@@ -1541,42 +1594,40 @@ def press_alignment(c, offer):
     return payload
 
 
-def advance_alignment(c, now, *, follow=True, step=33_333_333, request=None):
+def advance_alignment(c, now, *, follow=True, step=33_333_333):
     now[0] += step
     if follow:
         c.follower.bus.present = dict(c.follower.bus.goal)
     c.heartbeat(now[0])
-    return c.tick(request)
+    return c.tick()
 
 
 @pytest.mark.parametrize('angles', [dict(shoulder_pan=60), dict(gripper=40),
                                     dict(shoulder_pan=60, wrist_flex=-35, gripper=30)])
+@pytest.mark.parametrize('alignment_rig', ['memory','hardware'], indirect=True)
 def test_alignment_measured_handoff_and_follow(alignment_rig, angles):
     c, now, lt, ft, _ = alignment_rig
     offer = request_alignment(c, **angles)
-    assert offer['action']=='move' and not any(item.startswith('write_') for item in lt+ft)
+    assert offer['action']=='move' and not any(item.startswith('write_') for item in lt+ft), offer
     press_alignment(c, offer)
     initial = c.last_goal_rad.copy()
     final = np.asarray(c.last_activation['state']['initial_target_rad'])
     previous, speed = initial, np.zeros(6)
     for i in range(480):
         dt = 130_000_000 if i == 99 else 33_333_333
-        assert advance_alignment(c, now, step=dt) is None and not c.active and c.sequence==0
+        assert advance_alignment(c, now, step=dt) is None and c.sequence==0
         velocity = (c.last_goal_rad-previous)*1e9/dt
         assert np.all(abs(velocity)<=c.path.velocity)
         assert np.all(abs(velocity-speed)*1e9/dt<=c.path.acceleration)
         previous, speed = c.last_goal_rad, velocity
         if i == 0:
             assert max(abs(c.last_goal_rad - initial)) < .01
-        if c.motion.settled:
+        if c.active:
             break
-    assert c.motion.settled and c.offer['action']=='follow'
+    assert c.active and not c.motion and not c.offer
     np.testing.assert_array_equal(c.last_goal_rad, final)
     np.testing.assert_array_equal(c.last_feedback['q_measured'], final)
     move_leader_pan(c.leader, -.1)
-    assert advance_alignment(c, now) is None and not c.active
-    np.testing.assert_array_equal(c.last_goal_rad, final)
-    assert advance_alignment(c, now,request=ticket(c.offer)) is None
     assert c.active and not c.motion and c.sequence==0
     assert advance_alignment(c,now)['command_sent'] and c.sequence==1
     assert .04 < abs(c.last_goal_rad[0]-final[0]) <= c.max_joint_delta_rad
@@ -1585,7 +1636,9 @@ def test_alignment_measured_handoff_and_follow(alignment_rig, angles):
 @pytest.mark.parametrize('start,requested,expected,align', [(0, 150, 133.89, True),
                                                             (120, 150, 133.89, False),
                                                             (0, -140, -77.63, True)])
-def test_alignment_wrist_uses_same_reachable_goal(alignment_rig, tmp_path, request, start, requested, expected, align):
+@pytest.mark.parametrize('source', ['memory','hardware'])
+def test_alignment_wrist_uses_same_reachable_goal(alignment_rig, tmp_path, request, start, requested, expected,
+                                                 align, source, monkeypatch):
     import hashlib
     from robot_learning_workbench.robot.devices import offline_motor_tables
     from robot_learning_workbench.robot.sdk_calibration import _profile
@@ -1609,6 +1662,13 @@ def test_alignment_wrist_uses_same_reachable_goal(alignment_rig, tmp_path, reque
     c.follower.read_only = True
     c.follower.connect()
     request.addfinalizer(c.follower.close)
+    if source == 'hardware':
+        from robot_learning_workbench.robot.supervised import Teleoperation
+        pair = dict(leader=c.leader, follower=c.follower)
+        plan = installed_plan(pair, tmp_path, monkeypatch)
+        c = Teleoperation(**pair, model_bounds=c.bounds, session_id='wrist', plan=plan, device_source=source)
+        c.heartbeat(now[0])
+        request.addfinalizer(c.stop)
     c.leader.bus.present['wrist_roll'] = c.leader.precision_mapper.joint_goal_raw('wrist_roll', np.radians(requested))
     if align:
         offer = request_alignment(c)
@@ -1618,10 +1678,9 @@ def test_alignment_wrist_uses_same_reachable_goal(alignment_rig, tmp_path, reque
         assert np.degrees(c.motion.end[4]) == pytest.approx(expected, abs=.1)
         for _ in range(690):
             advance_alignment(c, now, follow=False)
-            if c.motion.settled:
+            if c.active:
                 break
-        assert c.motion.settled and not c.active
-        advance_alignment(c,now,follow=False,request=ticket(c.offer))
+        assert c.active and c.motion is None
     else:
         c.start(command_id='near')
         for _ in range(9):
@@ -1680,12 +1739,13 @@ def test_alignment_interruption_and_stop(alignment_rig, fault, record_property):
     for _ in range(38):
         advance_alignment(c, now)
     if fault.startswith('wait_'):
-        while not c.motion.settled:
+        while c.motion.stable_since is None or now[0]+33_333_333-c.motion.stable_since < c.path.settle_ns:
             advance_alignment(c, now)
+        now[0] += 33_333_333
         assert not c.active
     before = ft.count('write_Goal_Position')
     if fault == 'path_exit':
-        c.follower.bus.present['elbow_flex']+=1
+        c.follower.bus.present['elbow_flex']+=2
     elif fault == 'wait_goal':
         c.follower.bus.goal['shoulder_pan']-=1
     elif fault == 'wait_feedback':
@@ -1744,48 +1804,53 @@ def test_alignment_interruption_and_stop(alignment_rig, fault, record_property):
 
 
 @pytest.mark.parametrize('new_gap',[False,True])
-def test_fixed_target_settles_short_and_waits_for_the_next_click(alignment_rig,new_gap):
+@pytest.mark.parametrize('alignment_rig', ['memory','hardware'], indirect=True)
+def test_fixed_target_settles_short_and_checks_latest_leader(alignment_rig,new_gap):
     c, now, *_ = alignment_rig
     offer = request_alignment(c,shoulder_pan=55)
     move_leader_pan(c.leader,np.radians(5))
     press_alignment(c,offer)
     assert np.degrees(c.motion.end[0])==pytest.approx(60,abs=.15)
-    move_leader_pan(c.leader,-1.25)
+    move_leader_pan(c.leader,-1.25 if new_gap else -.1)
     stopped = c.follower.precision_mapper.joint_goal_raw('shoulder_pan',np.radians(59.6))
-    for _ in range(380):
-        c.follower.bus.present=dict(c.follower.bus.goal)
-        c.follower.bus.present['shoulder_pan']=min(stopped,c.follower.bus.present['shoulder_pan'])
-        advance_alignment(c,now,follow=False)
-        if c.motion.settled:
+    final = c.motion.end.copy()
+    for i in range(380):
+        c.follower.bus.present = dict(c.follower.bus.goal)
+        c.follower.bus.present['shoulder_pan'] = min(stopped, c.follower.bus.present['shoulder_pan'])
+        c.follower.bus.present['elbow_flex'] += i % 2
+        try:
+            advance_alignment(c, now, follow=False, step=4_000_000 if i==252 else 33_333_333)
+        except DeviceError as error:
+            assert new_gap and 'Leader 자세가 크게 변경' in str(error)
             break
-    assert c.motion.settled and c.offer['action']=='move' and not c.active
-    if not new_gap:
-        move_leader_pan(c.leader,1.25)
-        advance_alignment(c,now,follow=False)
-        assert c.offer['action']=='follow' and not c.active
-        move_leader_pan(c.leader,-.1)
+        if c.active:
+            break
     assert np.degrees(c.last_feedback['q_measured'][0])==pytest.approx(59.6,abs=.1)
-    final=c.last_goal_rad.copy()
-    for _ in range(650):
-        advance_alignment(c,now,follow=False)
-        np.testing.assert_array_equal(c.last_goal_rad,final)
-    assert not c.active
-    advance_alignment(c,now,follow=False,request=ticket(c.offer))
     np.testing.assert_array_equal(c.last_goal_rad,final)
+    assert not c.motion and not c.offer
     if new_gap:
-        assert not c.active and not c.motion.settled and c.motion.end[0]<0
+        assert not c.active and c.follower.supervised_stop['state']=='held'
     else:
-        assert c.active and c.motion is None
+        assert c.active
         assert advance_alignment(c,now,follow=False)['command_sent']
         assert .04 < final[0]-c.last_goal_rad[0] <= c.max_joint_delta_rad
 
 
-def test_alignment_session_handoff_excludes_motion(supervised_worker, monkeypatch):
+@pytest.mark.parametrize('supervised_worker', ['manual', 'capture', 'paired', 'installed_capture', 'installed_paired'],
+                         indirect=True)
+def test_alignment_session_handoff_excludes_motion(supervised_worker, monkeypatch, record_property):
     """Run the serial owner one turn at a time without sleeping on a fake clock."""
     from robot_learning_workbench.robot.capture import freeze_capture, read_feedback
     session, now, events, lt, ft, _ = supervised_worker
     loop, c = session.control, session.teleoperation
-    move_leader_pan(c.leader, .45)
+    physical = c.device_source == 'hardware'
+    if physical:
+        from robot_learning_workbench.robot.alignment import InstalledPath
+        assert isinstance(c.path, InstalledPath), c.path_error
+        assert c.leader._sdk_bus and c.follower.usb_identity
+    move_leader_pan(c.leader, np.pi/3 if physical else .45)
+    loop.sample()
+    assert c.offer['action'] == 'move', c.offer
     approval=click(session,'move')
     session.emit()
     assert session.state=='OBSERVING' and c.offer['action']=='move'
@@ -1806,47 +1871,237 @@ def test_alignment_session_handoff_excludes_motion(supervised_worker, monkeypatc
         turn.set()
         assert done.wait(2), loop.error
     if not isinstance(session, RealSimSession) and not session.manual:
-        loop.record = True
+        session.record_enabled = loop.record = True
         loop.rows = type(loop.rows)()
     session.dispatch([approval, ui_heartbeat()])
     assert done.wait(2) and session.state == 'ALIGNING'
     progress = [e['payload']['progress'] for e in events if e['kind'] == 'status'][-1]
     assert not progress['teleop_active'] and not progress['capture_request_allowed']
+    p2 = dict(kind='p2_start', command_id='early-p2', payload={})
+    if isinstance(session, RealSimSession):
+        session.dispatch([p2])
+        assert not session.recording
+        assert [e['payload']['status'] for e in events if e['kind']=='command_ack'][-1]=='rejected'
     snapshot = dict(kind='session_snapshot', command_id='early',payload=dict(requested_ns=now[0]))
     session.dispatch([dict(approval,command_id='replay'), snapshot, ui_heartbeat()])
     assert [e['payload']['status'] for e in events if e['kind']=='command_ack'][-2:] == ['rejected','rejected']
     assert not session.capture_queue.jobs
     owner=loop.thread
-    for _ in range(200):
+    motion = c.motion
+    goals = [c.last_goal_rad.copy()]
+    assert np.array_equal(goals[0], motion.start)
+    for _ in range(380):
         step()
-        assert not loop.rows and not c.sequence and not c.active
-        if c.motion.settled:
+        goals.append(c.last_goal_rad.copy())
+        assert not loop.rows and not c.sequence
+        if c.active:
             break
-    assert c.motion.settled and c.offer['action']=='follow'
-    session.emit()
-    assert session.state=='ALIGNING'
-    session.dispatch([dict(approval,command_id='delayed'),dict(snapshot,command_id='wait'),ui_heartbeat()])
-    assert [e['payload']['status'] for e in events if e['kind']=='command_ack'][-2:] == ['rejected','rejected']
-    assert not session.capture_queue.jobs and not loop.rows
-    start=click(session,'follow')
-    session.dispatch([start,dict(start,command_id='double'),ui_heartbeat()])
-    assert [e['payload']['status'] for e in events if e['kind']=='command_ack'][-2:] == ['completed','rejected']
-    step()
+    assert c.motion is None and not c.offer
+    dt = 33_333_333/1e9
+    steps = np.diff(goals, axis=0)
+    speed = steps/dt
+    acceleration = np.diff(speed, axis=0)/dt
+    assert np.all(abs(steps) <= .05) and np.all(abs(speed) <= c.path.velocity)
+    assert np.all(abs(acceleration) <= c.path.acceleration)
+    assert np.array_equal(goals[-1], motion.end) and not np.any(steps[-1])
+    assert c.alignment_end_ns-motion.stable_since >= c.path.settle_ns
+    assert c.consumed == {'move'}
+    record_property('motion',json.dumps(dict(seconds=len(steps)*dt, settle_s=(c.alignment_end_ns-motion.stable_since)/1e9,
+        first_step=abs(steps[0]).max(), max_step=abs(steps).max(), max_speed=abs(speed).max(),
+        max_acceleration=abs(acceleration).max(), transition_step=abs(steps[-1]).max())))
     assert c.active and owner is loop.thread and not loop.rows
     session.emit()
     assert session.state == 'TELEOP_ACTIVE'
     snapshot['payload']['requested_ns'] = c.alignment_end_ns
-    with pytest.raises(ValueError,match='대기 구간'):
+    with pytest.raises(ValueError,match='전환 구간'):
         freeze_capture(session,snapshot,{})
+    move_leader_pan(c.leader, -.12)
     step()
+    assert .04 < motion.end[0] - c.last_goal_rad[0] <= .05
+    record_property('follow_step', motion.end[0] - c.last_goal_rad[0])
     read_feedback(c.follower, loop, session.history, session.stability)
     assert len(session.history) == 1 and session.history[0]['timestamp_ns'] > c.alignment_end_ns
+    if getattr(session, 'record_enabled', False):
+        assert hasattr(session, 'recorder')
+        session.record_control()
+        assert session.recorder.pending['sequence']==1 and not session.recorder.rows
+        step()
+        session.record_control()
+        assert session.recorder.rows[0]['sequence']==1 and session.recorder.pending['sequence']==2
     rows, error = loop.drain()
-    assert not error and len(rows) == (0 if getattr(session, 'manual', False) else 1)
+    assert not error and len(rows) == int(isinstance(session, RealSimSession))
     if rows:
         assert rows[0]['sequence'] == 1 and rows[0]['timestamp_ns'] > c.alignment_end_ns
+        assert not session.recording
+        # The operator can now start P2 separately. Substitute the storage worker.
+        recording = SimpleNamespace(progress=lambda: {}, finish=lambda *args: None,
+                                    worker=SimpleNamespace(join=lambda: None))
+        monkeypatch.setattr('robot_learning_workbench.robot.p2_video.TeleopRecording',lambda *a,**k: recording)
+        session.renderer = SimpleNamespace(correction_enabled=False, last_live={'id':'frame'}, close=lambda: None)
+        session.dispatch([dict(p2, command_id='record')])
+        assert session.recording is recording and c.active
     session.dispatch([dict(kind='teleop_stop',command_id='stop',payload={})])
     assert session.state == 'OBSERVING' and loop.stop_result['state'] == 'held'
+
+
+@pytest.mark.parametrize('paired', [False, True])
+def test_installed_recipe_pins_evidence_and_connect_is_passive(tmp_path, monkeypatch, paired):
+    from robot_learning_workbench.robot import real_sim, session, session_devices
+    from robot_learning_workbench.recipe import verify_prepared_inputs, RecipeError
+    if paired:
+        recipe, _, data, config = configured_scene(tmp_path)
+        for name in ('leader_device_profile', 'leader_calibration_profile'):
+            data['inputs'][name] = config['inputs'][name]
+    else:
+        recipe, _, data = session_recipe(tmp_path)
+        data['inputs']['source_robot_model'] = str(OLD)
+    data['execution'] = {'device_source':'hardware'}
+    recipe.write_text(yaml.safe_dump(data))
+    assert 'teleop_alignment' not in prepare_recipe(read_recipe(recipe)).resolved_inputs
+    previous = None
+    for index in range(2):
+        leader, follower, lt, ft, _ = devices(tmp_path, data['inputs'] if paired else None)
+        pair = dict(leader=leader, follower=follower)
+        setup = SimpleNamespace(resolved_inputs={'robot_model': {'path': data['inputs']['robot_model']}},
+                                effective_settings={'execution': {}})
+        installed_plan(pair, tmp_path, monkeypatch, plan=setup)
+        path = tmp_path/'teleop-alignment.json'
+        plan = prepare_recipe(read_recipe(recipe))
+        assert Path(plan.resolved_inputs['teleop_alignment']['path']) == path
+        verify_prepared_inputs(plan)
+        # Fake bus and camera boundary: never instantiate serial ports or renderer.
+        for d in pair.values():
+            monkeypatch.setattr(d, 'connect', lambda: None)  # already connected above
+        monkeypatch.setattr(session_devices, 'create_observer', lambda spec, profile: pair[spec['role']])
+        monkeypatch.setattr(session_devices, 'construct_cameras', lambda plan: {})
+        monkeypatch.setattr(real_sim, 'RenderProcess', lambda *a: SimpleNamespace(close=lambda: None))
+        monkeypatch.setattr(real_sim if paired else session, 'start_snapshot_writer', lambda writer: writer)
+        chosen, cameras, bounds = construct(plan)
+        assert chosen == pair
+        worker = (RealSimSession(plan, chosen, cameras, events=lambda e: None) if paired else
+                  HardwareSession(plan, chosen, cameras, bounds, events=lambda e: None))
+        try:
+            worker.connect()
+            move_leader_pan(leader, .6)
+            worker.control.sample()
+            c = worker.teleoperation
+            assert c.offer['action']=='move', c.offer
+            if previous:
+                c.heartbeat(time.monotonic_ns())
+                with pytest.raises(ValueError, match='제안 변경'):
+                    c.start(command_id='old', request=previous)
+            previous = ticket(c.offer)
+            assert not c.active and not c.motion and not any(op.startswith('write_') for op in lt+ft)
+            path.write_bytes(path.read_bytes()+b' ')
+            with pytest.raises(RecipeError):
+                verify_prepared_inputs(plan)
+            worker.control.sample()
+            assert c.offer['action']=='blocked'
+        finally:
+            worker.close()
+
+
+@pytest.mark.parametrize('fault', ['missing', 'expired', 'identity', 'model', 'mesh', 'empty', 'rating',
+                                   'table', 'gripper', 'middle', 'self', 'memory'])
+def test_installed_sweep_blocks_unsafe_or_unknown_before_writes(alignment_rig, tmp_path, monkeypatch, fault):
+    from test_calibration_contract import CURRENT
+    from robot_learning_workbench.robot.supervised import Teleoperation
+    from real2sim_builder.calibration.geometry import compile_link_transforms
+    c, now, lt, ft, _ = alignment_rig
+    pair = dict(leader=c.leader, follower=c.follower)
+    changes = {'expired':dict(valid_until_unix_s=1), 'identity':dict(mapping_identity='bad'),
+               'model':dict(urdf_sha256='bad'), 'mesh':dict(mesh_sha256={}), 'empty':dict(obstacles_m=[]),
+               'rating':dict(acceleration_rad_s2=[0]*6), 'table':dict(table_z_m=2),
+               'gripper':dict(adjacent_clearance_rad=[[-3,3]]*5+[[1.5,1.6]])}.get(fault,{})
+    if fault == 'self':
+        changes.update(tool_envelope_m=[[-.7]*3, [.7]*3], table_z_m=-3,
+                       obstacles_m=[[[3,3,3],[4,4,4]]])
+    if fault == 'middle':
+        # Put a small obstacle only at the exact mid-sweep gripper.
+        point = compile_link_transforms(CURRENT)(dict.fromkeys(JOINTS,0.))['tool0'][:3,3]
+        changes['obstacles_m'] = [[(point-.003).tolist(), (point+.003).tolist()]]
+    plan = installed_plan(pair, tmp_path, monkeypatch, **changes)
+    if fault == 'missing':
+        del plan.resolved_inputs['teleop_alignment']
+    ctl = Teleoperation(**pair, model_bounds=c.bounds, session_id='checked', plan=plan,
+                        device_source='memory' if fault == 'memory' else 'hardware')
+    if fault == 'middle':
+        ctl.follower.bus.present['shoulder_pan'] = ctl.follower.precision_mapper.joint_goal_raw('shoulder_pan',-1.)
+        start = ctl.feedback()[2]
+        end = start.copy()
+        end[0] = 1.
+        ctl.path.check(start,start)
+        ctl.path.check(end,end)
+        with pytest.raises(ValueError,match='장애물'):
+            ctl.path.check(start,end)
+    offer = request_alignment(ctl, shoulder_pan=60)
+    assert offer['action']=='blocked' and offer['reason'] and not offer.get('request_id')
+    assert not any(s.startswith('write_') for s in lt+ft)
+    assert not ctl.active and not ctl.motion
+    if fault == 'self':
+        assert '자체 충돌' in offer['reason']
+    if fault == 'missing':
+        assert request_alignment(ctl, shoulder_pan=4)['action']=='follow'
+
+
+@pytest.mark.parametrize('gap', [.10, .348, .352])
+def test_installed_near_boundary_and_initial_hold(alignment_rig, tmp_path, monkeypatch, gap):
+    from robot_learning_workbench.robot.supervised import Teleoperation
+    c, now, _, _, _ = alignment_rig
+    pair = dict(leader=c.leader, follower=c.follower)
+    plan = installed_plan(pair, tmp_path, monkeypatch)
+    ctl = Teleoperation(**pair, model_bounds=c.bounds, session_id='checked', plan=plan, device_source='hardware')
+    ctl.heartbeat(now[0])
+    assert not ctl._far(np.zeros(6), np.full(6,.35))
+    offer = request_alignment(ctl, shoulder_pan=np.degrees(gap))
+    assert offer['action'] == ('move' if gap > .35 else 'follow')
+    ctl.start(command_id='once', request=ticket(offer))
+    assert ctl.follower.bus.goal == ctl.follower.bus.present and ctl.active == (gap <= .35)
+    first = ctl.last_goal_rad.copy()
+    advance_alignment(ctl, now)
+    assert max(abs(ctl.last_goal_rad-first)) <= .05
+    ctl.stop()
+
+
+@pytest.mark.parametrize('alignment_rig', ['hardware'], indirect=True)
+@pytest.mark.parametrize('fault', ['cancel', 'disconnect', 'installation_change', 'stalled', 'unconfirmed_stop'])
+def test_installed_loss_cannot_enter_following(alignment_rig, tmp_path, monkeypatch, fault):
+    c, now, _, ft, _ = alignment_rig
+    request = press_alignment(c, request_alignment(c, shoulder_pan=60))
+    for _ in range(70):
+        advance_alignment(c, now)
+    if fault in ('cancel', 'unconfirmed_stop'):
+        # Stop arrives at the last hardware recheck, after settling.
+        check = c.leader._check_identity
+        def cancel(*, hardware=False):
+            check(hardware=hardware)
+            if hardware and c.motion and c.motion.settled:
+                c.cancelled = lambda: True
+                if fault == 'unconfirmed_stop':
+                    c.follower._torque_enabled_by_session.clear()
+                    c.follower.bus.fault = 'readback'
+        monkeypatch.setattr(c.leader,'_check_identity',cancel)
+    elif fault == 'installation_change':
+        (tmp_path/'teleop-alignment.json').write_text('{}')
+    elif fault == 'disconnect':
+        c.leader.bus.is_connected = False
+    with pytest.raises(DeviceError) as failure:
+        for i in range(340):
+            if fault == 'stalled':
+                c.follower.bus.present['shoulder_pan'] += 1 if i % 2 else -1
+            advance_alignment(c, now, follow=fault!='stalled')
+            assert not c.active
+    assert not c.active and not c.motion and c.sequence==0
+    if fault in ('cancel', 'unconfirmed_stop'):
+        assert c.cancelled()
+    if fault == 'installation_change':
+        assert '설치 근거' in str(failure.value)
+    if fault == 'unconfirmed_stop':
+        assert c.follower.supervised_stop['state']=='unknown'
+        with pytest.raises(DeviceError, match='Stop hold Goal readback differs'):
+            c.follower.close()
+    with pytest.raises((ValueError, DeviceError)):
+        c.start(command_id='late',request=request)
 
 
 def test_near_preview_and_delayed_command_cannot_authorize_a_large_move(supervised_worker):
@@ -1946,20 +2201,23 @@ def test_alignment_rechecks_approval_at_each_write(alignment_rig, monkeypatch, c
         assert c.follower.bus.goal == c.follower.bus.present
 
 
+@pytest.mark.parametrize('alignment_rig', ['memory','hardware'], indirect=True)
 def test_alignment_does_not_complete_on_a_near_but_unsettled_sample(alignment_rig):
     c, now, *_ = alignment_rig
     press_alignment(c, request_alignment(c, shoulder_pan=60))
     for _ in range(240):
         advance_alignment(c, now)
     assert not c.active
-    for i in range(16):
+    for i in range(26):
         c.follower.bus.present = dict(c.follower.bus.goal)
-        c.follower.bus.present['shoulder_pan'] -= i % 2  # under angle tolerance, still moving
+        c.follower.bus.present['shoulder_pan'] -= 3 * (i % 2)  # under angle tolerance, still moving
         advance_alignment(c, now, follow=False)
     assert not c.active and not c.motion.settled
     for _ in range(25):
         advance_alignment(c, now)
-    assert c.motion.settled and not c.active
+        if c.active:
+            break
+    assert c.active and not c.motion
 
 
 def test_alignment_recording_break_never_pairs_pre_and_post_motion():

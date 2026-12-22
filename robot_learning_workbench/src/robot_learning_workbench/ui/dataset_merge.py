@@ -10,11 +10,10 @@ from PyQt6.QtWidgets import (
     QLineEdit, QListWidget, QListWidgetItem, QPlainTextEdit, QPushButton, QTableWidget,
     QTableWidgetItem, QVBoxLayout, QWidget,
 )
-from scene_contract.atomic import write_atomic_bytes
 from scene_contract.naming import numbered_path
 
 from .jobs import BackendJob
-from .paths import protected_destination
+from .paths import protected_destination, save_new_script
 
 
 class DatasetMergeDialog(QDialog):
@@ -359,7 +358,7 @@ class DatasetMixDialog(QDialog):
                 if 'feedback_evaluations' in spec:
                     spec['feedback_evaluations'] = [str(self.base_dir / p) for p in spec['feedback_evaluations']]
             content = yaml.safe_dump(spec, allow_unicode=True, sort_keys=False).encode('utf-8')
-            write_atomic_bytes(path, content, exclusive=True)
+            save_new_script(path, content)
             self._set_recipe(path.resolve(), content, spec, self.mode.currentData())
             self.status.setText('저장됨 · ' + str(path))
         except (OSError, ValueError, RuntimeError, yaml.YAMLError) as exc:

@@ -43,8 +43,8 @@ def _publish_bytes(source, target, checksum):
         temporary.unlink(missing_ok=True)
 
 
-def _image_asset(candidate, source, checksum):
-    reference = {'path': f'evidence/assets/{checksum}.png', 'sha256': checksum}
+def _asset(candidate, source, checksum):
+    reference = {'path': f'evidence/assets/{checksum}{source.suffix.lower()}', 'sha256': checksum}
     target = evidence_path(candidate, reference['path'])
     if target.exists():
         evidence_member(candidate, reference)
@@ -55,8 +55,6 @@ def _image_asset(candidate, source, checksum):
 
 def publish_comparison(owner, source):
     """Give each completed Builder comparison an immutable image inventory."""
-    if not owner.info.get('evidence_layout'):
-        return
     root = owner.root
     source = evidence_path(root, source)
     if comparison_manifest(root, source) is not None:
@@ -65,7 +63,7 @@ def publish_comparison(owner, source):
     images = {}
     for path in sorted(paths):
         evidence_path(root, path)
-        images[path.relative_to(source).as_posix()] = _image_asset(root, path, sha(path))
+        images[path.relative_to(source).as_posix()] = _asset(root, path, sha(path))
     write(source / 'manifest.json', {'schema': COMPARISON_SCHEMA, 'images': images})
     for path in paths:
         path.unlink()
@@ -116,33 +114,14 @@ def selected_comparison(candidate, final):
 
 def publish_final_comparison(owner, source):
     final = evidence_path(owner.root, 'fitting/final')
-    if owner.info.get('evidence_layout'):
-        publish_comparison(owner, source)
-        reference = _reference(owner.root, source / 'manifest.json')
-        owner.project.checkpoint()
-        write(final / 'manifest.json', {'schema': COMPARISON_SCHEMA, 'comparison': reference})
-        return
-    final.parent.mkdir(parents=True, exist_ok=True)
-    with TemporaryDirectory(dir=final.parent, prefix='.comparison-') as directory:
-        staged = Path(directory) / 'new'
-        backup = Path(directory + '-previous')
-        shutil.copytree(source, staged)
-        owner.project.checkpoint()
-        if final.exists():
-            final.rename(backup)
-        try:
-            staged.rename(final)
-        except OSError:
-            if backup.exists():
-                backup.rename(final)
-            raise
-        if backup.exists():
-            shutil.rmtree(backup)
+    publish_comparison(owner, source)
+    reference = _reference(owner.root, source / 'manifest.json')
+    owner.project.checkpoint()
+    write(final / 'manifest.json', {'schema': COMPARISON_SCHEMA, 'comparison': reference})
 
 
 def retain_fitting(candidate,best,report):
     """Retain a valid non-regressing round and its mutable Candidate closure."""
-    import shutil
     from .scene import validate
     validate(candidate.scene,candidate.project.root)
     candidate.check_scope(candidate.scene)
@@ -153,7 +132,7 @@ def retain_fitting(candidate,best,report):
     if metrics.get('input_signature')!=signature:raise ValueError('Stale fitting checkpoint metrics')
     if best:
         previous=read(best/'manifest.json')
-        old = fitting_scores(read(checkpoint_member(candidate.root, best, previous, 'metrics.json')))
+        old = fitting_scores(read(checkpoint_member(candidate.root, previous, 'metrics.json')))
         if any(signature[key]!=previous['signature'][key]for key in ('evidence_sha256','scene_memo_sha256')):return best
         def external_files(record):
             return {path:digest for path,digest in record['files'].items()
@@ -185,42 +164,34 @@ def retain_fitting(candidate,best,report):
         if (root / name).is_file():
             paths.add(root / name)
     paths.update(path for path in (root / 'physics').rglob('*') if path.is_file())
-    new_layout = bool(candidate.info.get('evidence_layout'))
-    parent = evidence_path(root, 'checkpoints' if new_layout else 'fitting/checkpoints')
+    parent = evidence_path(root, 'checkpoints')
     parent.mkdir(parents=True, exist_ok=True)
     folder = numbered_path(parent, 'checkpoint')
     final = evidence_path(root, 'fitting/final')
     source = selected_comparison(root, final)
     images = comparison_manifest(root, source)
     manifest = {'scores': scores, 'signature': signature, 'files': {}, 'authoring_run': run_identity(candidate)}
-    if new_layout:
-        manifest.update(schema=CHECKPOINT_SCHEMA, report=report)
-        if images is not None:
-            manifest['comparison'] = _reference(root, source / 'manifest.json')
-            for name, reference in images['images'].items():
-                evidence_member(root, reference)
-                manifest['files'][name] = reference
-        else:
-            for path in final.glob('previews/*/*.png'):
-                evidence_path(root, path)
-                manifest['files'][path.relative_to(final).as_posix()] = _image_asset(root, path, sha(path))
+    manifest.update(schema=CHECKPOINT_SCHEMA, report=report)
+    if images is not None:
+        manifest['comparison'] = _reference(root, source / 'manifest.json')
+        for name, reference in images['images'].items():
+            evidence_member(root, reference)
+            manifest['files'][name] = reference
     else:
-        paths.update(path for path in (final / 'previews').rglob('*') if path.is_file())
+        for path in final.glob('previews/*/*.png'):
+            evidence_path(root, path)
+            manifest['files'][path.relative_to(final).as_posix()] = _asset(root, path, sha(path))
 
     with TemporaryDirectory(dir=parent, prefix='.checkpoint-') as directory:
         staged = Path(directory)
         write(staged / 'scene.yaml', candidate.scene)
         manifest['scene_sha256'] = sha(staged / 'scene.yaml')
-        if not new_layout:
-            write(staged / 'report.json', report)
-            manifest['report_sha256'] = sha(staged / 'report.json')
         for index, path in enumerate(sorted(paths), 1):
             name = evidence_path(root, path).relative_to(root).as_posix()
-            location = Path('payload', f'{index:04d}-{path.name}') if new_layout else Path('files', name)
+            location = Path('payload', f'{index:04d}-{path.name}')
             checksum = sha(path)
             _publish_bytes(path, staged / location, checksum)
-            manifest['files'][name] = ({'path': (folder / location).relative_to(root).as_posix(), 'sha256': checksum}
-                                       if new_layout else checksum)
+            manifest['files'][name] = {'path': (folder / location).relative_to(root).as_posix(), 'sha256': checksum}
         write(staged / 'manifest.json', manifest)
         staged.rename(folder)
     return folder
@@ -263,35 +234,23 @@ def record(candidate,stage,status,*,images=(),files=(),summary='',details=None):
     with exclusive(candidate.project):
         candidate.require_open();root=candidate.root/'evidence'
         index=read(root/'index.json')if(root/'index.json').is_file()else{'schema':'real2sim.visual-evidence/1','candidate':candidate.name,'stages':[]}
-        folder=numbered_path(root/stage,'attempt');folder.mkdir(parents=True)
-        row={'id':stage,'status':status,'path':folder.relative_to(root).as_posix(),'summary':str(summary),
-             'details':copy.deepcopy(details or{}),'images':[],'files':[],'physical_verified':False,'run_identity':run_identity(candidate)}
+        row = dict(id=stage, status=status, summary=str(summary), details=copy.deepcopy(details or {}),
+                   images=[], files=[], physical_verified=False, run_identity=run_identity(candidate))
         guide = candidate.root / 'workspace/work/inputs/AGENTS.md'
         if guide.is_file():
             row['guidance'] = {'path': guide.relative_to(candidate.root).as_posix(), 'sha256': sha(guide)}
         runtimes = sorted((candidate.root / 'workspace/attempts').glob('attempt_*/runtime.json'))
         row['runtime'] = read(runtimes[-1]) if runtimes else None
         row['input_signature']=candidate.project.signature(candidate.scene)
-        occupied=set()
         for kind, path, digest in prepared:
-            if kind == 'images' and path.suffix.lower() == '.png' and candidate.info.get('evidence_layout'):
-                asset = _image_asset(candidate.root, path, digest)
-                target = candidate.root / asset['path']
-            else:
-                name = path.name
-                if name in occupied:
-                    name = str(len(occupied) + 1) + '_' + name
-                occupied.add(name)
-                target = folder / 'artifacts' / name
-                _publish_bytes(path, target, digest)
-            row[kind].append({'path': target.relative_to(root).as_posix(), 'sha256': digest,
+            asset = _asset(candidate.root, path, digest)
+            row[kind].append({'path': Path(asset['path']).relative_to('evidence').as_posix(), 'sha256': digest,
                               'source': os.path.relpath(path, candidate.project.root)})
-        write(folder/'stage.json',row)
-        (folder/'report.md').write_text('# '+stage+' — '+status+'\n\n'+str(summary)+'\n',encoding='utf8')
-        index['stages'].append(row);write(root/'index.json',index)
+        index['stages'].append(row)
+        write(root/'index.json', index)
         if not (candidate.root/'workspace/run.json').is_file():
             _index_html(root,index)
-        return folder
+        return row
 
 
 def _index_html(root,index):
@@ -301,18 +260,8 @@ def _index_html(root,index):
         for image in row['images']:
             link=html.escape(image['path'],quote=True);text+='<a href="'+link+'"><img loading="lazy" src="'+link+'"></a>'
         for file in row['files']:
-            text+='<p><a href="'+html.escape(file['path'],quote=True)+'">'+html.escape(Path(file['path']).name)+'</a></p>'
-        for name in ('scene_state.json','checkpoint.json'):
-            if(root/row['path']/name).is_file():text+='<p><a href="'+html.escape(row['path']+'/'+name,quote=True)+'">'+name+'</a></p>'
-        iteration=row.get('details',{}).get('iteration')
-        if iteration:
-            identifier(iteration)
-            for path in sorted((root/'04_iterations'/iteration/'comparisons').glob('*/*.png')):
-                text+='<a href="'+html.escape(path.relative_to(root).as_posix(),quote=True)+'">'+html.escape(path.name)+'</a> '
-            for name in ('changes.json','checkpoint.json','report.md'):
-                path=root/'04_iterations'/iteration/name
-                if path.is_file():text+='<p><a href="'+html.escape(path.relative_to(root).as_posix(),quote=True)+'">'+iteration+' / '+name+'</a></p>'
-        text+='<p><a href="'+html.escape(row['path'],quote=True)+'/stage.json">Stage record / SHA</a></p></section>';sections.append(text)
+            text+='<p><a href="'+html.escape(file['path'],quote=True)+'">'+html.escape(Path(file['source']).name)+'</a></p>'
+        sections.append(text+'<p><a href="index.json">Stage records</a></p></section>')
     page='<!doctype html><meta charset="utf-8"><title>Scene 제작 기록</title><style>body{font:16px sans-serif;background:#18212b;color:#eee;max-width:1500px;margin:24px auto}a{color:#6de0c1}img{max-width:48%;margin:4px}section{border-top:1px solid #607080;padding:12px}</style><h1>Scene 제작 기록</h1><p>실제 생성 파일과 관측 근거. 추정값은 Calibration/물리 인증이 아닙니다.</p>'+'\n'.join(sections)
     (root/'index.html').write_text(page,encoding='utf8')
 
@@ -383,7 +332,7 @@ def _gallery(candidate, source, rows, label, *, kinds=tuple(_IMAGE_LABELS), dire
     return cameras or '<p>저장된 비교 이미지가 없습니다.</p>'
 
 
-def rebuild_index(candidate_dir, *, report=None, backup_legacy=False):
+def rebuild_index(candidate_dir, *, report=None):
     """Rebuild the official Builder timeline and final dashboard from saved evidence."""
     candidate = Path(candidate_dir).resolve()
     if not evidence_path(candidate, 'candidate.json').is_file():
@@ -391,9 +340,6 @@ def rebuild_index(candidate_dir, *, report=None, backup_legacy=False):
     root = evidence_path(candidate, 'evidence')
     root.mkdir(exist_ok=True)
     target = evidence_path(candidate, 'evidence/index.html')
-    legacy = evidence_path(candidate, 'evidence/index.legacy.html')
-    if backup_legacy and target.is_file() and not legacy.exists():
-        shutil.copyfile(target, legacy)
     report = catalog_mapping(evidence_path(candidate, 'reconstruction.json')) if report is None else report
     timeline = []
     comparisons = []
@@ -499,6 +445,5 @@ if __name__ == '__main__':
 
     parser = argparse.ArgumentParser(description='Rebuild an existing Candidate evidence dashboard from saved results.')
     parser.add_argument('candidate_dir')
-    parser.add_argument('--backup-legacy', action='store_true')
     args = parser.parse_args()
-    print(rebuild_index(args.candidate_dir, backup_legacy=args.backup_legacy))
+    print(rebuild_index(args.candidate_dir))

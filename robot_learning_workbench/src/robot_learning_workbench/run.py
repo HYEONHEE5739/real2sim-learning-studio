@@ -12,7 +12,7 @@ import sys
 import threading
 import time
 import uuid
-from .recipe import RecipeError,Issue,STAGE_SPECS,read_recipe,verify_prepared_inputs,_plain,_bytes,_sha,_resolve
+from .recipe import output_conflict, RecipeError,Issue,STAGE_SPECS,read_recipe,verify_prepared_inputs,_plain,_bytes,_sha,_resolve
 from .ipc import (
     CommandReceipt, EventPage, RunError, RunStatus, _ack, _append_event, _atomic, _command,
     _decode, _directory_lock, _exclusive, _fail, _identifier, _poll_commands, _read, _stage_event,
@@ -85,13 +85,16 @@ def _yaml_snapshot(raw):
         return {'base64':base64.b64encode(raw).decode('ascii')}
 
 
+def snapshot_bytes(value):
+    return value.encode('utf-8') if isinstance(value,str) else base64.b64decode(value['base64'],validate=True)
+
+
 def saved_recipe_bytes(root, original):
     prepared = root / 'prepared.json'
     if not prepared.exists():  # Worker stopped before capturing its inputs.
         return original.read_bytes(), original
     value = _read(prepared)['saved_yaml']['recipe']
-    raw = value.encode('utf-8') if isinstance(value,str) else base64.b64decode(value['base64'],validate=True)
-    return raw, prepared
+    return snapshot_bytes(value), prepared
 
 
 def _worker_identity():
@@ -145,12 +148,19 @@ def output_auxiliary_path(output, suffix):
     return output.with_name(output.name + suffix)
 
 
-def _output_lease(output):
+def _output_lease(output, inherited=None):
     """Hold the output name in the kernel even if both on-disk records disappear."""
+    name = b'\0robot-learning-workbench-output-' + _sha(os.fsencode(Path(output).resolve())).encode()
+    if inherited is not None:
+        lease = socket.socket(fileno=inherited)
+        lease.set_inheritable(False)
+        if lease.getsockname() != name:
+            lease.close()
+            _fail('REQUEST_CONFLICT', 'output', f'출력 경로와 워커가 일치하지 않습니다 · {output}')
+        return lease
     lease = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     try:
-        key = _sha(os.fsencode(Path(output).resolve()))
-        lease.bind('\0robot-learning-workbench-output-' + key)
+        lease.bind(name)
         return lease
     except OSError as error:
         lease.close()
@@ -165,61 +175,28 @@ def _path_identity(path):
 
 
 def check_new_output(output):
-    """Check a fresh destination without changing its reservation or run history."""
-    output = Path(output)
-    if output.exists() or output.is_symlink():
-        _fail('OUTPUT_EXISTS', 'output', 'new output required')
+    """Only an occupied name or a live worker prevents fresh creation."""
+    if os.path.lexists(output):
+        _fail('OUTPUT_EXISTS', 'output', output_conflict(output))
     with _output_lease(output):
         pass
-    marker = output_reservation_path(output)
-    if not os.path.lexists(marker):
-        return
-    previous = _read(marker)
-    if not isinstance(previous, dict) or not isinstance(previous.get('run_dir'), str):
-        _fail('RUN_STATE_UNKNOWN', str(marker), 'missing reservation owner')
-    # A completed trash move has its own receipt and immutable journal claim.
-    # Never strand a payload if the original rename was interrupted.
-    journal = Path(previous['run_dir'])
-    slot = output.parent.parent/'.workbench-trash'/journal.name
-    if os.path.lexists(slot/'result'):
-        if (slot.resolve() != slot or not (slot/'result').is_dir() or (slot/'result').is_symlink()
-                or (slot/'receipt.json').is_symlink() or not (slot/'receipt.json').is_file()):
-            _fail('RUN_STATE_UNKNOWN', 'output.directory', '휴지통 원본 또는 이동 기록을 확인하세요.')
-        receipt = _read(slot/'receipt.json')
-        if (not isinstance(receipt, dict)
-                or receipt.get('state') != 'trashed' or receipt.get('path') != str(output)
-                or receipt.get('generation') != previous.get('output_generation')
-                or receipt.get('run_id') != previous.get('run_id') or journal.name != previous.get('run_id')):
-            _fail('RUN_STATE_UNKNOWN', 'output.directory', '휴지통 이동 미확인 · 다른 출력 이름을 사용하세요.')
-    try:
-        status = read_status(previous['run_dir'])
-    except RunError:
-        if previous.get('lifetime_guard') and not (Path(previous['run_dir']) / 'run.json').exists():
-            return
-        raise
-    except (KeyError, TypeError, AttributeError) as error:
-        raise RunError('RUN_STATE_UNKNOWN', str(marker), 'incomplete reservation owner record') from error
-    if status.status in ('completed', 'cancelled', 'failed') or status.exit_code is not None:
-        return
-    if status.status == 'unknown':
-        _fail('RUN_STATE_UNKNOWN', 'output', '이전 작업 종료 미확인 · 다른 출력 이름을 사용하세요.')
-    _fail('OUTPUT_EXISTS', 'output', '다른 작업이 실행 중입니다 · 다른 출력 이름을 사용하세요.')
 
 
-def output_matches_run(output, run_dir):
+def output_matches_run(output, run_dir=None, *, run_id=None):
     """Keep historical result links within one dataset generation, including its appends."""
-    marker = output_reservation_path(output)
-    if not run_dir or not (Path(run_dir)/'run.json').is_file():
-        return False
-    if not os.path.lexists(marker):
-        return False
-
     try:
+        previous = Path(run_dir) if run_dir else None
+        if previous and run_id and run_id != previous.name:
+            return False
+        marker = output_reservation_path(output)
+        if not os.path.lexists(marker):
+            from .run_archive import read_archive
+            record = read_archive(output)
+            return bool(record and record['run_id'] == (previous.name if previous else run_id))
+        if not previous or not (previous/'run.json').is_file():
+            return False
         owner = _read(marker)
         generation = owner.get('output_generation')
-        previous = Path(run_dir)
-        if generation is None:
-            return previous.name == owner.get('run_id')
         record = _read(previous / 'run.json')
         output_id = record.get('output_file_identity')
         if previous.name == owner.get('run_id') and record.get('result_seal'):
@@ -230,8 +207,7 @@ def output_matches_run(output, run_dir):
             return False
         if previous.name in (owner['run_id'], generation):
             return True
-        claim = _read(previous / 'run.json')['claim_path']
-        return _read(Path(claim)).get('output_generation') == generation
+        return bool(generation and _read(Path(record['claim_path'])).get('output_generation') == generation)
     except (RunError, OSError, KeyError, ValueError, RuntimeError, TypeError, AttributeError):
         return False
 
@@ -249,26 +225,32 @@ def _validate_output_boundaries(doc, output, run_root):
                 _fail('OUTPUT_EXISTS', 'output', 'immutable input boundary')
 
 
-def _validate_resume_reservation(reservation, output):
-    previous = Path(reservation['run_dir'])
-    try:
-        status = read_status(previous)
-    except RunError:
-        if previous.exists():
-            raise
-        from .data.native import DataError, _inactive
-        try:
-            with _inactive(output):
-                pass
-        except DataError as error:
-            if error.code != 'RUN_ACTIVE':
-                raise
-            _fail('OUTPUT_EXISTS', 'output', 'previous Native writer is still active')
-        except OSError as error:
-            raise RunError('RUN_STATE_UNKNOWN', str(output), 'cannot verify that the Native writer is inactive') from error
-    else:
-        if status.status not in ('completed', 'cancelled', 'failed', 'unknown'):
+def _validate_resume_reservation(output, reservation):
+    from .data.native import DataError, _inactive
+
+    if reservation is not None:
+        previous = Path(reservation['run_dir'])
+        if previous.exists() and read_status(previous).status not in ('completed', 'cancelled', 'failed', 'unknown'):
             _fail('OUTPUT_EXISTS', 'output', 'reserved by another active run')
+    # A direct Native writer does not own an IPC journal or a worker lease.
+    try:
+        with _inactive(output):
+            pass
+    except DataError as error:
+        if error.code != 'RUN_ACTIVE':
+            raise
+        _fail('OUTPUT_EXISTS', 'output', 'previous Native writer is still active')
+    except OSError as error:
+        raise RunError('RUN_STATE_UNKNOWN', str(output), 'cannot verify that the Native writer is inactive') from error
+
+
+def _create_claim(claim):
+    # Serialize creating the first request with removing empty temporary directories.
+    parent = claim.parents[2]
+    parent.mkdir(parents=True, exist_ok=True)
+    with _directory_lock(parent):
+        claim.parent.mkdir(parents=True, exist_ok=True)
+        return os.open(claim, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
 
 
 def start(request,*,run_root=None):
@@ -280,9 +262,13 @@ def start(request,*,run_root=None):
     if not claim.exists():
         pre_doc=read_recipe(req.recipe_path,expected_stage=req.expected_stage)
         _validate_output_boundaries(pre_doc, req.output_path.resolve(), root)
-    (root/'requests').mkdir(parents=True,exist_ok=True)
+        if not (STAGE_SPECS[pre_doc.spec.stage].append_counter is not None and pre_doc.spec.execution.get('resume',False)):
+            # Reject occupied names before creating any launch records.
+            for path in {pre_doc.base_dir/pre_doc.spec.output['directory'], req.output_path}:
+                if os.path.lexists(path):
+                    _fail('OUTPUT_EXISTS','output',output_conflict(path))
     payload=_sha(_bytes(req));run_id=uuid.uuid4().hex;run_dir=root/run_id
-    try:fd=os.open(claim,os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o600)
+    try:fd=_create_claim(claim)
     except FileExistsError:
         old=_read(claim)
         if old.get('payload_sha256')!=payload:_fail('REQUEST_CONFLICT','request_id','same ID with different payload')
@@ -296,7 +282,8 @@ def start(request,*,run_root=None):
     try:
         doc=pre_doc or read_recipe(req.recipe_path,expected_stage=req.expected_stage)
         if doc.sha256!=req.expected_recipe_sha256:_fail('INPUT_CHANGED','recipe','saved YAML changed')
-        output=(doc.base_dir/doc.spec.output['directory']).resolve()
+        destination = doc.base_dir/doc.spec.output['directory']
+        output = destination.resolve()
         if output!=req.output_path.resolve():_fail('REQUEST_CONFLICT','output','must match saved Recipe')
         appending=STAGE_SPECS[doc.spec.stage].append_counter is not None and doc.spec.execution.get('resume',False)
         if appending:
@@ -307,35 +294,32 @@ def start(request,*,run_root=None):
         if (doc.spec.objects or doc.spec.functions) and (req.task_modules_path is None or req.expected_modules_sha256 is None):_fail('TASK_MODULES_INVALID','task_modules','explicit list and expected bytes SHA required')
         output.parent.mkdir(parents=True,exist_ok=True)
         reservation=output_reservation_path(output)
-        with _directory_lock(output.parent):
-            info['lifetime_guard'] = True
+        # The same live socket covers launch, monitor and worker, including
+        # the handoff before the worker can create its output directory.
+        with _output_lease(output) as lease:
             if appending:
-                with _output_lease(output):
-                    pass
-                if os.path.lexists(reservation):
-                    previous = _read(reservation)
-                    _validate_resume_reservation(previous, output)
-                    if 'output_reused' in previous:
-                        info['output_reused'] = previous['output_reused']
+                previous = _read(reservation) if os.path.lexists(reservation) else None
+                _validate_resume_reservation(output, previous)
+                if previous is None:
+                    from .run_archive import read_archive
+                    previous = read_archive(output)
+                if previous:
+                    info['output_reused'] = previous.get('output_reused', False)
                 from .recipe_inputs import result_generation
                 try:
                     info.update(result_generation(doc, 'append_dataset', output))
                 except RecipeError as error:
                     _fail('INPUT_CHANGED', 'output', str(error))
             else:
-                check_new_output(output)
-                info['output_generation'] = run_id
-                info['output_reused'] = reservation.exists()
-                if info['output_reused'] or any(
-                        os.path.lexists(output.with_name(output.name + suffix)) for suffix in (
-                            '.staging', '.official.log', '.official-config.json', '.training-intent.json',
-                            '.resume-input', '.hub.log', '.hub-result.json')):
-                    info['isolated_auxiliaries'] = True
+                if os.path.lexists(destination):
+                    _fail('OUTPUT_EXISTS', 'output', output_conflict(destination))
+                info.update(output_generation=run_id, output_reused=os.path.lexists(reservation),
+                            isolated_auxiliaries=True)
             _atomic(reservation, info)
-        wire=WorkerRequest(req,run_id,run_dir,sys.executable,uuid.uuid4().hex);_atomic(run_dir/'worker_request.json',_plain(wire))
-        info['worker_request_sha256']=_sha((run_dir/'worker_request.json').read_bytes());_atomic(claim,info)
-        with (run_dir/'stdout.log').open('ab',buffering=0) as log:
-            process=subprocess.Popen([sys.executable,'-B','-m','robot_learning_workbench.cli','worker','--monitor',str(run_dir)],env=_worker_environment(doc.spec),stdin=subprocess.DEVNULL,stdout=log,stderr=subprocess.STDOUT,close_fds=True)
+            wire=WorkerRequest(req,run_id,run_dir,sys.executable,uuid.uuid4().hex);_atomic(run_dir/'worker_request.json',_plain(wire))
+            info['worker_request_sha256']=_sha((run_dir/'worker_request.json').read_bytes());_atomic(claim,info)
+            with (run_dir/'stdout.log').open('ab',buffering=0) as log:
+                process=subprocess.Popen([sys.executable,'-B','-m','robot_learning_workbench.cli','worker','--monitor','--output-lease',str(lease.fileno()),str(run_dir)],env=_worker_environment(doc.spec),stdin=subprocess.DEVNULL,stdout=log,stderr=subprocess.STDOUT,pass_fds=(lease.fileno(),))
         spawn={'worker_token':wire.worker_token,'process_spawn_returned':True,'exit_monitored':True}
         if type(getattr(process,'pid',None)) is int:
             try:
@@ -386,10 +370,10 @@ def _run_stage(plan,*,events,commands,runtime=None):
         if launcher is not None:launcher.app.close()
 
 
-def execute(request,*,_runner=None):
+def execute(request,*,_runner=None, _lease_fd=None):
     from contextlib import ExitStack
     with ExitStack() as runtime:
-        runtime.enter_context(_output_lease(request.request.output_path))
+        runtime.enter_context(_output_lease(request.request.output_path, _lease_fd))
         result=_execute(request,_runner=_runner,runtime=runtime)
         if result.status=='failed' and 'carb.settings' in sys.modules:
             # Fast Kit shutdown exits with code zero. Let the CLI return the

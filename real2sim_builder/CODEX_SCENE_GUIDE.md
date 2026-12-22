@@ -1,6 +1,8 @@
 # Agent Real2Sim — Scene 제작 기술 가이드
 
-Builder의 입력·출력·저장·검증 계약을 설명한다. Scene 만들기와 Real/Sim 정합은 모두 `codex-workspace/1`을 사용한다. Builder는 실행 지침을 Candidate의 `workspace/work/inputs/AGENTS.md`에 동결하고 실행 목적과 입력을 프롬프트로 전달한다. [워크스페이스 지침](agent/WORKSPACE.md)
+[사용 절차](../docs/builder-scene-guide.md)에 따라 Scene Prepare에서 사진과 캡처로 초기 Scene을 만든다. Real / Sim은 사용자가 녹화한 영상에서 정합할 자세를 고른다. 승인된 Side 비교 이미지를 Codex CLI로 판독하고 Python에서 팔 오프셋과 카메라 자세를 계산한다. 검증 구간은 따로 둔다. 결과는 새 Scene에 저장하며 실물 명령 역변환을 자동 승인하지 않는다.
+
+이 문서의 Builder 에이전트와 기존 Candidate 재정합 도구는 `codex-workspace/1`을 사용한다. Real / Sim의 녹화 정합은 별도 분석 호출로 동작한다. [워크스페이스 지침](agent/WORKSPACE.md)
 
 ## 0. 담당 범위와 보호 조건
 
@@ -64,13 +66,12 @@ Scene, 원본 RGB·Memo·Capture, 실측값, URDF·Mapping·측정 q, 실제 Cal
 
 첫 초안을 저장한 뒤 Codex가 Real·Sim 오버레이와 확대 크롭을 직접 보고 대응점과 수정 대상을 결정한다. 코드는 형상 제작, 렌더링, 오버레이·크롭 생성, FK·물리 계산, 수동 대응점의 수치 최적화와 스키마 저장에 쓴다. OpenCV 색상 필터·배경 차분·자동 마스크 기반 피팅은 사용자가 해당 방법을 명시적으로 요청한 경우에만 사용한다.
 
-P2처럼 승인된 장치 Side 렌즈와 관절 프로필이 있으면 Scene Prepare와 Refit은 [장치 보정 절차](agent/WORKSPACE.md#approved-device-alignment-in-scene-prepare-and-refit)를 따른다. 수평 로봇 베이스를 기준으로 로봇 CAD 점만 사용해 Side 카메라를 먼저 맞춘다. `real2sim_builder.calibration.side_lock`은 Side 원본 픽셀 격자에서 고정 K·왜곡과 보정된 FK를 사용한다. Side Pose와 베이스가 잠기면 FK Wrist 광학을 검토하고, 두 카메라 체크포인트가 저장되면 물체를 배치한다.
+초기 Scene은 하드웨어 보정본과 측정 q를 사용한다. 이전 배치의 영상 보정이나 검증용 관측은 가져오지 않는다. 선택된 보정본에 영상 보정이 붙어 있으면 하드웨어 측정만 있는 버전을 선택한다. 사진만 있는 경우에도 외형 초안을 저장하고 관측할 수 없는 항목을 표시한다.
 
 1. **비교 격자를 맞춘다.** 각 Capture의 해상도·K·왜곡을 확인한다. Real과 Sim 렌더는 같은 원본 왜곡 격자 또는 같은 `newCameraMatrix` 무왜곡 격자를 사용한다. Real, Sim, 50% 오버레이와 베이스·손끝·물체 등 같은 좌표의 크롭을 열어 본다. 픽셀 차이는 확대 전 격자에서 읽는다.
 2. **가용한 근거로 카메라·로봇 기준을 정한다.** 승인된 장치 보정이 없는 경우 확인 가능한 로봇이나 정적 기준을 비교해 미확정 자세를 조정한다. 보정된 카메라 변환과 실측 치수는 보호한다.
 3. **Codex가 로봇 대응점을 직접 확인한다.** 뻗은 자세와 접은 자세의 팔꿈치·손목 힌지, 그리퍼 구멍과 손끝을 확대해 Real 픽셀과 대응하는 URDF 링크 로컬 3D 점을 기록한다. 고정 베이스의 발끝이나 모서리도 같은 방식으로 연결한다. 점을 양쪽 이미지에 표시하고 직접 열어 확인한다. 가려지거나 확실히 대응시키기 어려운 점은 빼고, 하우징 끝 같은 대리점은 실제 축 중심과 구분해 적는다.
-4. **장치 관절 보정이 없을 때 SO-ARM101의 초기 가설로 Model B를 검토한다.** 추정 가능한 베이스 6-DoF, 팔 5축 영점 오프셋 `delta_q0`, Shoulder Lift·Elbow Flex의 중력 처짐 계수 `K_sag`를 한 번에 푼다. 관절 스케일은 `s=1.0`으로 두고 베이스 국소 회전벡터의 각 성분을 ±10°로 제한한다. 측정 q에서 속도를 0으로 두고 계산한 중력 토크를 사용한다. 베이스 기준점에 더 큰 가중치를 주고 약한 L2 정규화를 적용한다. 보정 출처로 보호된 변환은 고정한다. 한 번에 한 포즈의 모든 로봇 점을 제외하고 다시 풀어 LOO(Leave-One-Pose-Out) 오차를 비교한다. 정적 기준점은 각 회차에서 공유한다. 경계값에 닿거나 베이스 Yaw와 Shoulder Pan이 상쇄되면 각각의 실제 오차는 미확정으로 기록한다. 대안은 동일 포즈와 LOO로 비교하고 관측이 지지하는 자유도만 사용한다. 가설과 추정 결과는 기존 실측 근거와 분리해 기록한다.
-5. **최종 오버레이를 보고 저장한다.** 전체 이미지와 베이스·팔꿈치·손목·그리퍼·물체 확대 크롭을 다시 열고, `WORKLOG.md`에 관측 ID, 전후 적합·LOO 오차, 악화한 자세, 파라미터와 이미지 경로를 남긴다. 검증용으로 따로 확보한 Capture는 최적화와 후보 선택에서 제외한다. Scene에 저장할 수 있는 배치와 별도 시뮬레이션 관절 프로필을 함께 기록한다. 원본 q·URDF·물리 마운트·실물 제어값은 보호한다. 약 2px 목표에 미달하거나 일부 신호가 부족해도 최선의 초안과 미해결 오차를 저장한다.
+4. **최종 오버레이를 보고 저장한다.** 베이스·팔꿈치·손목·그리퍼·물체의 오차와 불확실성을 `WORKLOG.md`에 기록한다. 초기 제작에서 영상으로 팔 오프셋·배율·처짐을 맞추지 않는다. 새로운 관절 보정은 [녹화 후 정밀 정합](../docs/builder-scene-guide.md)에서만 계산한다.
 
 ### Scene Prepare와 최초 배치
 
@@ -85,9 +86,13 @@ Builder는 구조적으로 유효한 초안을 먼저 보존한다. 이후 불�
 - 같은 픽셀 Grid에서 Wrist와 강체로 고정된 손바닥·고정 턱의 특징점은 팔이 움직여도 같은 픽셀에 투영된다. 가려진 특징점은 비교에서 제외한다. 움직이는 턱은 측정된 개방 상태를 반영한다. 먼저 고정 형상 위치를 비교한 뒤 물체·가림을 확인하고, 렌즈·광학 장착 변환·그리퍼 외형 오차를 구분한다.
 - 초기 Wrist Pose는 선택한 Rig의 명목 광학 프레임으로 시작한다. `codex-workspace/1`에서는 광학 근거를 인용해 미보정 Wrist의 링크 상대 Pose를 추정할 수 있다. 실측 또는 보정 출처가 있는 `optical_pose_bounds`가 있으면 해당 범위를 확인한다. 여러 관측의 q를 적용해 하나의 링크 상대 변환이 일관되는지 확인한다. 하우징의 Visual과 물리 Mount, q·URDF·보정은 각각 보호한다. 자료가 부족한 광학 보정은 미확정으로 기록한다. [Wrist 수정 검사](src/real2sim_builder/editing.py#L187)
 
-장치 공용 `effective_calibration.json`이 제공되면 관절 오프셋·스케일·처짐 계수는 고정한다. Builder 렌더러에는 원본 측정 q를 넘겨 Sim FK에 한 번만 적용한다. 장치 프로필에 승인된 `side_camera`가 있으면, 새 Candidate의 미보정 Side 카메라에 원본 K와 왜곡을 적용하고 Export에 무왜곡 실행 격자를 고정한다. Side 카메라 자세는 Scene에서 따로 맞춘다. Real/Sim은 연결 시 장치의 관절 보정과 Side 렌즈 보정을 읽고, Real 영상과 Sim 렌더에 같은 `newCameraMatrix`를 사용한다. 화면의 관절 보정 토글은 q 보정에만 적용된다. Precision Calibration의 **Sim 관절 보정 JSON 승인**은 같은 장치의 유효한 Side 렌즈 보정을 유지한다.
+### 녹화 후 정밀 정합
 
-### Real/Sim 비교와 후보 선택
+[녹화 정합](../robot_learning_workbench/src/robot_learning_workbench/robot/recording_refit.py)은 원본을 읽고 독립 검증을 통과한 새 Revision에 카메라 자세와 정방향 전용 팔 보정을 저장한다. 카메라와 로봇 기준점이 고정된 경우 그대로 유지한다. 검증용 영상은 로컬에서만 사용한다. 사용하는 Scene의 `real_sim_calibration.json`은 Sim FK에 한 번 적용한다.
+
+### 별도 CLI에서 기존 Candidate를 정합할 때
+
+`refit-pairs`에서 승인된 장치 프로필이 있는 Source의 카메라를 다시 잠그는 경우 [카메라 고정 절차](agent/WORKSPACE.md#approved-device-alignment-in-explicit-refits)를 따른다. 이 절의 채택 기준은 Candidate 작업에만 적용한다.
 
 - Real/Sim은 선택한 기존 Scene의 Object ID·버전·URDF를 출발점으로 사용한다. 봉인된 실제 Side/Wrist를 같은 q의 새 Native 렌더와 비교한다. `render_context`의 실제 카메라·Robot FK, 원본·Sim·Overlay·Difference, 가능한 윤곽과 가림으로 원인을 판단한다.
 - Agent는 작업 폴더에서 비교 렌더와 확대 크롭을 만들어 수정할 Pose, Camera, 형상을 결정한다. 새 형상은 자산 제출에 연결하고 사용한 영상 좌표와 Object-local 대응점은 실험 기록에 남긴다. Builder는 봉인된 Capture에서 관측 기록을 다시 구성하고 최종 Scene을 독립적으로 렌더한다.
@@ -103,13 +108,13 @@ Builder는 구조적으로 유효한 초안을 먼저 보존한다. 이후 불�
 
 선택한 Robot Rig에 `isaac/binding.json`이 있으면 자동 Export는 Rig SHA와 USD 의존 파일 SHA를 확인하고, MuJoCo 물리 실행 URDF와 대조한 Articulation을 `robot.bindings.isaac.asset_path`에 기록한다. Refit은 출발 Package의 바인딩을 우선 승계한다. Isaac Real/Sim은 같은 Scene의 관절 보정과 무왜곡 카메라 격자를 사용한다. Source Demo용 Physics 프로필은 같은 Package에서 별도로 준비한다. [Articulation 생성·검증](src/real2sim_builder/exporters/isaac_robot.py) · [자동 바인딩](src/real2sim_builder/export.py#L355)
 
-SO-101 Wrist Cam 공용 리그의 `fingertip_pads/binding.json`은 아이보리 패드와 분할된 손끝 충돌 메시를 포함한 `so101_wrist_cam.fingertips.urdf`를 지정한다. Scene 만들기는 패드를 로봇 외형으로 불러오고, 자동 Export는 이 URDF에서 MuJoCo MJCF와 Isaac USD를 생성한다. 해당 URDF가 이미 포함된 Revision에서 Refit하면 패키지 안의 동일한 URDF를 승계한다. 기존 Revision에서 같은 공용 리그로 Refit하면 새 Export에 패드를 포함한다. 캡처, Precision 매핑, P2는 원래 좌표용 URDF를 계속 사용한다. 기존 실행 패키지와 Recipe는 각자 기록한 Revision을 사용한다. [공용 리그 설정](../docs/wrist-camera-rig.md)
+SO-101 Wrist Cam 공용 리그의 `fingertip_pads/binding.json`은 아이보리 패드와 분할된 손끝 충돌 메시를 포함한 `so101_wrist_cam.fingertips.urdf`를 지정한다. Scene 만들기는 패드를 로봇 외형으로 불러오고, 자동 Export는 이 URDF에서 MuJoCo MJCF와 Isaac USD를 생성한다. 해당 URDF가 이미 포함된 Revision에서 Refit하면 패키지 안의 동일한 URDF를 승계한다. 기존 Revision에서 같은 공용 리그로 Refit하면 새 Export에 패드를 포함한다. 캡처, 하드웨어 캘리브레이션, Real/Sim 보정 캘리브레이션은 원래 좌표용 URDF를 계속 사용한다. 기존 실행 패키지와 Recipe는 각자 기록한 Revision을 사용한다. [장치와 보정본의 경로](../docs/WORKBENCH_RUNS_LAYOUT.md)
 
 ## 6. Visual Evidence·Stop/Resume
 
 Candidate의 `evidence/index.html`과 `index.json`은 최초 Scene, 실제 렌더, 전후 변화, 자산 버전, 중단과 실패를 기록한다. 점이나 Box 주석, 실제 Blender 미리보기, Simulator 이미지의 출처를 표시한다. 실패한 렌더와 미확인 관측에는 상태와 사유를 남긴다.
 
-Stop 후에는 제출 파일, 실험 코드, 결과 이미지와 유효한 체크포인트를 보존한다. 이어서 실행은 `codex-session.json`의 세션 ID와 동결 작업 폴더를 사용한다. 대화 재개가 실패할 때 작업 파일 기반 복구를 선택할 수 있다. 검증 코드가 변경된 뒤 완료 영수증 재사용이 거부되면 기존 Scene을 열람하고 새 Candidate에서 실행한다.
+Stop 후에는 제출 파일, 실험 코드, 결과 이미지와 유효한 체크포인트를 보존한다. 이어서 실행은 `codex-session.json`의 세션 ID와 동결 작업 폴더를 사용한다. 대화 재개가 실패할 때 작업 파일 기반 복구를 선택할 수 있다. 검증 계약 버전이 달라 완료 영수증 재사용이 거부되면 기존 Scene을 열람하고 새 Candidate에서 실행한다.
 
 ## 7. 개발자 런타임 연결
 

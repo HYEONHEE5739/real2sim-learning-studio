@@ -7,7 +7,7 @@ from .editing import PROTECTED, apply
 from .files import frozen_project_path, read, sha, write
 from .object_assets import instance_operation
 from .scene import local_path
-from .submission_compiler import apply_device_side_intrinsics, owned_file
+from .submission_compiler import owned_file
 
 
 def captured_robot(candidate,images,*,scene=None):
@@ -29,7 +29,10 @@ def captured_robot(candidate,images,*,scene=None):
     scene['frames']['robot_base']={'parent':'world','transform':value(np.eye(4).tolist(),'estimated',['robot-base coordinate gauge, not measured World registration'])}
     importer=asset_importer(candidate.project,scene)
     if model.suffix.lower()=='.urdf':objects,fk=reference_geometry(model,joints,importer)
-    else:objects,fk=reference_model(model,joints,importer,candidate.root/'robot_reference')
+    else:
+        from tempfile import TemporaryDirectory
+        with TemporaryDirectory() as scratch:
+            objects,fk=reference_model(model,joints,importer,scratch)
     scene['objects'].extend(objects)
     for name,pose in fk.items():scene['frames']['robot_link_'+name]={'parent':'robot_base','transform':value(pose.tolist(),'derived',['recorded measured-q FK'])}
     scene['robot_model']={'format':'urdf'if model.suffix.lower()=='.urdf'else'mjcf','path':model.relative_to(candidate.project.root).as_posix(),
@@ -171,7 +174,7 @@ def freeze_inputs(project, seed, context, workspace, catalogue):
     from .object_assets import list_object_assets
 
     inputs = workspace / 'inputs'
-    trial = frozen_project_path(inputs, new=True)
+    trial = frozen_project_path(inputs)
     copied = {}
     from .evidence import sdk_reference_image
     registered = project.read_evidence(resolve=False)
@@ -321,11 +324,10 @@ def freeze_inputs(project, seed, context, workspace, catalogue):
     if model:
         freeze_native({'path': model['path'], 'sha256': model['model_sha256']})
     if profile := seed.get('reconstruction_state', {}).get('device_joint_calibration'):
-        write(inputs / 'effective_calibration.json', profile)
+        write(inputs / 'real_sim_calibration.json', profile)
     write(trial / 'project.yaml', {'schema': 'real2sim.project/1', 'id': 'agent_experiment',
                                   'name': project.info['name']})
-    write(trial / 'working/owner.json', {'schema': 'real2sim.builder-owner/1', 'project_id': 'agent_experiment'})
-    write(trial / 'working/state.json', {'status': 'DRAFT', 'stage': None, 'iteration': 0})
+    write(trial / 'working/state.json', {'project_id': 'agent_experiment', 'status': 'DRAFT', 'stage': None, 'iteration': 0})
     write(trial / 'input/evidence.yaml', subset)
     write(inputs / 'scene.json', seed)
     exposed = {key:item for key,item in context.items() if key != 'reserved_reference_ids'}
@@ -630,54 +632,26 @@ def _setup(candidate, config, scene_state, refit):
     }, []
 
 def bind_device_joint_calibration(project, seed):
-    """Pin the selected device's correction and optional Side lens when creating a Scene."""
+    """Use the bound hardware coordinates alone for a new Scene Prepare draft."""
     from scene_contract.calibration_set import read_set, reference
-    from scene_contract.effective_calibration import DeviceJointAdapter, _mapping_identity
-
-    from .device_calibration import (
-        configuration_mapping, device_profile_path, device_side_projection, load_device_profile,
-    )
+    from scene_contract.effective_calibration import _mapping_identity
+    from scene_contract.so101 import PrecisionMapper
     from .project import bound_configuration
-    import numpy as np
 
     state = seed.setdefault('reconstruction_state', {})
-    model = seed.get('robot_model') or {}
-    try:
-        configuration = bound_configuration(project.root, project.workspace)
-        if not configuration:
-            return None
-        selected = read_set(configuration)
-        if selected is not None:
-            state.pop('device_joint_calibration', None)
-            state.pop('calibration_set', None)
-            if 'follower' not in selected['roles']:
-                return None
-            configured = configuration_mapping(configuration)
-            if model.get('mapping') and _mapping_identity(model['mapping']) != _mapping_identity(configured):
-                raise ValueError('Capture and selected Follower coordinates differ')
-            record = selected.get('effective')
-            if record is None:
-                if model.get('mapping'):
-                    state['calibration_set'] = reference(selected)
-                return None
-        else:
-            if not device_profile_path(configuration).is_file():
-                return None
-            record = load_device_profile(device_profile_path(configuration))
-            if record['device_id'] != configuration.parent.name:
-                raise ValueError('Device effective calibration belongs to a different device')
-        urdf = (local_path(project.root, model['path']) if model
-                else configuration.parent / read(configuration)['inputs']['robot_model'])
-        mapping = model.get('mapping') or configuration_mapping(configuration)
-        DeviceJointAdapter(record, urdf, np.eye(4), mapping)
-        if 'side_camera' in record:
-            camera_config = configuration.parent / read(configuration)['inputs']['camera_config']
-            device_side_projection(record, read(camera_config)['cameras']['side'])
-    except (ImportError, OSError, ValueError, KeyError, TypeError) as error:
-        return str(error)
-    if selected is not None and model.get('mapping'):
+    state.pop('device_joint_calibration', None)
+    state.pop('calibration_set', None)
+    configuration = bound_configuration(project.root, project.workspace)
+    if not configuration:
+        return
+    selected = read_set(configuration)
+    if not selected:
+        return
+    if selected['effective']:
+        raise ValueError('초기 Scene에는 영상 보정이 없는 하드웨어 보정본을 선택하세요.')
+    mapping = (seed.get('robot_model') or {}).get('mapping')
+    if mapping and 'follower' in selected['roles']:
+        configured = PrecisionMapper(selected['roles']['follower']['profile']).metadata()
+        if _mapping_identity(mapping) != _mapping_identity(configured):
+            raise ValueError('Capture and selected Follower coordinates differ')
         state['calibration_set'] = reference(selected)
-    state['device_joint_calibration'] = record
-    if seed.get('cameras'):
-        apply_device_side_intrinsics(seed)
-    return None

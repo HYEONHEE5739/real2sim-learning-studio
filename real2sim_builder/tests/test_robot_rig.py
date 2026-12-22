@@ -147,6 +147,8 @@ def test_explicit_rig_import_affects_candidate_only_and_reuses_frozen_variant(tm
     first=import_robot_rig(candidate,rig['path'],joints={'hinge':.2,'gripper':.1})
     scene=candidate.scene
     assert scene['robot_model']['format']=='urdf'
+    assert scene['robot_model']['path'].startswith('input/assets/')
+    assert not (project.root/'input/assets/assets').exists()
     assert scene['robot_model']['joint_names']==['hinge','gripper']
     assert 'robot_link_camera_optical_frame'in scene['frames']
     assert not scene['robot_model']['mapping_verified']

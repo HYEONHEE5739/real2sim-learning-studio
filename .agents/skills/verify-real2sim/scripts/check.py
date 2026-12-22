@@ -44,7 +44,7 @@ CHECKS = {
          BUILDER + "test_agent_workspace.py::test_renderer_failure_retains_submission_and_resume_feedback",
          BUILDER + "test_agent_workspace.py::test_phone_only_proposal_is_saved_without_native_alignment",
          BUILDER + "test_agent_workspace.py::test_initial_saves_visual_asset_with_unfinished_sibling_and_no_camera",
-         BUILDER + "test_agent_workspace.py::test_regressed_second_trial_keeps_first_scored_draft",
+         BUILDER + "test_agent_workspace.py::test_second_trial_candidate_selection",
          BUILDER + "test_agent_workspace.py::test_first_draft_recovers_after_process_exit_between_receipt_and_scene"],
     ),
     ("quick", "model-library"): (

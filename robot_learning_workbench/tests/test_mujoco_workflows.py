@@ -31,15 +31,13 @@ from types import SimpleNamespace, SimpleNamespace as NS
 
 # Joint data contract
 
-def test_source_and_diagnostics_keep_distinct_gripper_ranges():
-    from robot_learning_workbench.data.recording import collection_coordinates
+def test_source_target_keeps_signed_gripper_in_model_radians():
     from robot_learning_workbench.engines.mujoco.source import source_target
 
     bounds = np.array([[-1., 1.]]*5 + [[-.174533, 1.74533]])
     binding = SimpleNamespace(limits=bounds)
     q = np.array([.11, -.22, .33, -.44, .55, -.12])
     np.testing.assert_array_equal(source_target(q, binding), q)
-    np.testing.assert_allclose(collection_coordinates(q), [*q[:5], 0.], atol=1e-7)
     assert q[5] == -.12
 
 
@@ -120,6 +118,7 @@ def test_recorded_episode_keeps_pre_state_and_requested_command():
     episode=native_api()[0]();source.record_frame(episode,before,np.eye(4),np.ones(6),time_s=0.,requested=np.ones(6)*2,signals={})
     episode.pre_export()
     np.testing.assert_array_equal(episode.data['obs']['policy']['joint_pos'][0],before['joint_positions'])
+    assert set(episode.data['collection']) == {'requested_action'}
     np.testing.assert_array_equal(episode.data['collection']['requested_action'][0],np.ones(6)*2)
     assert not np.array_equal(episode.data['obs']['policy']['joint_pos'][0],after['joint_positions'])
     assert episode.data['obs']['datagen_info']['eef_pose']['tool0'].dtype.__str__()=='torch.float32'
@@ -185,18 +184,6 @@ def test_step_ack_waits_for_actual_physics_steps():
     source.step_completed(state,events.append,7);assert events==[]
     source.step_completed(state,events.append,8)
     assert events[-1]['payload']=={'command_id':'two','status':'completed','applied_tick':8}
-
-def test_source_collection_coordinate_retains_b02_float32_fraction():
-    from robot_learning_workbench.data.recording import collection_coordinates
-    from robot_learning_workbench.robot.calibration import LEGACY_MAPPER
-    q=np.array([0.,.1,.2,.3,.4,LEGACY_MAPPER.gripper_zero_offset_rad
-                +90*LEGACY_MAPPER.gripper_rad_per_percent])
-    measured=q.copy()
-    state=collection_coordinates(q)
-    np.testing.assert_array_equal(state,np.array([0.,.1,.2,.3,.4,.9],dtype=np.float32))
-    np.testing.assert_array_equal(q,measured)
-    with pytest.raises(ValueError,match='finite'):
-        collection_coordinates(np.array([0.,0,0,0,0,np.nan]))
 
 def test_source_target_preserves_requested_and_rejects_outside_canonical_gripper():
     from types import SimpleNamespace
@@ -403,7 +390,7 @@ def test_source_demo_native_targets_prefer_pinned_profile_and_preserve_leader(tm
         with closing(sqlite3.connect((plan.output_path / 'collection.sqlite3').as_uri() + '?mode=ro', uri=True)) as db:
             assert db.execute('SELECT attempt FROM attempts').fetchall() == [(1,)]
             assert db.execute('SELECT count(*) FROM intents').fetchone() == (1,)
-        assert not list((plan.output_path / '.staging').iterdir())
+        assert not (plan.output_path / '.staging').exists()
         if exercise_retry:
             assert any(event['kind'] == 'command_ack' and event['payload']['command_id'] == 'stale-save'
                        and event['payload']['status'] == 'rejected' for event in events)

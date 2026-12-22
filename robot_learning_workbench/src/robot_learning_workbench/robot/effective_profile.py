@@ -11,7 +11,7 @@ from ..data.native import atomic_json, file_sha256
 
 from scene_contract.effective_calibration import (
     DeviceJointAdapter as DeviceJointAdapter,
-    FILENAME as FILENAME,
+    FILENAME as FILENAME, scene_correction,
     SCHEMA as SCHEMA,
     _gravity_identity as _gravity_identity,
     _kinematics_identity as _kinematics_identity,
@@ -57,25 +57,18 @@ def scene_rig_digest(root):
     return fingerprint(rig)
 
 
-def _same_follower(bound, selected):
-    import re
-    if not all(re.fullmatch(r'[A-Za-z0-9_-]+', bound[k]) for k in ('set_id','revision')):
-        return False
-    old = Path(selected['path']).parents[2]/bound['set_id']/bound['revision']/'calibration.json'
-    if not old.is_file() or file_sha256(old) != bound['sha256']:
-        return False
-    previous = json.loads(old.read_bytes())
-    before = previous['roles'].get('follower')
-    current = selected['roles'].get('follower')
-    return bool(before and current and previous['input_sha256']==selected['input_sha256']
-                and before['device']==current['device'] and before['sdk_sha256']==current['sdk_sha256']
-                and before['profile']['joints']==current['profile']['joints'])
+def _same_follower(a, b):
+    left, right = (item['roles'].get('follower') for item in (a, b))
+    return bool(left and right and left['device'] == right['device']
+                and left['sdk_sha256'] == right['sdk_sha256']
+                and left['profile']['joints'] == right['profile']['joints']
+                and a['input_sha256'] == b['input_sha256'])
 
 
-def resolve_scene_profile(root, bound, profile_sha256, *, configuration=None, source=False,
+def resolve_scene_profile(root, bound, snapshot, *, configuration=None, source=False,
                           selected=..., explicit=False, enabled=True, correction=None):
     """Use one choice at setup and Prepare. Never guess a newer revision."""
-    from scene_contract.calibration_set import read_set, reference
+    from scene_contract.calibration_set import read_set
 
     if selected is ...:
         selected = read_set(configuration) if configuration and Path(configuration).is_file() else None
@@ -85,77 +78,51 @@ def resolve_scene_profile(root, bound, profile_sha256, *, configuration=None, so
         return None
     if correction is not None:
         if not selected or not correction.get('effective'):
-            raise ValueError('승인된 P2와 Follower 보정본을 선택하세요.')
-        a, b = (record['roles'].get('follower') for record in (selected, correction))
-        if (not a or not b or a['device'] != b['device'] or a['sdk_sha256'] != b['sdk_sha256']
-                or a['profile']['joints'] != b['profile']['joints']
-                or selected['input_sha256'] != correction['input_sha256']):
-            raise ValueError('P2의 Follower, 영점·범위 또는 카메라/모델이 다릅니다. 보정 전 수집을 선택하세요.')
+            raise ValueError('승인된 Real/Sim 보정 캘리브레이션과 Follower 보정본을 선택하세요.')
+        if not _same_follower(selected, correction):
+            raise ValueError('보정 대상 Follower, 영점·범위 또는 카메라/모델이 다릅니다. 보정 전 수집을 선택하세요.')
         approval = correction['effective']
-        scene = json.loads((root/'scene.json').read_bytes())
-        parent = scene.get('validation',{}).get('source_scene')
-        origin = approval.get('source_scene')
-        if approval.get('rig_sha256'):
-            compatible = approval['rig_sha256']==scene_rig_digest(root)
-        else:
-            compatible = origin and origin in (parent, dict(scene_id=scene['scene_id'],revision=scene['revision'],
-                                                            manifest_sha256=file_sha256(root/'manifest.json')))
+        compatible = approval.get('rig_sha256') == scene_rig_digest(root)
         if not compatible or approval.get('camera_sha256') != selected['input_sha256'].get('camera_config'):
-            raise ValueError('P2 승인 근거의 Scene 또는 카메라가 다릅니다. 재정합 또는 새 분석이 필요합니다.')
+            raise ValueError('Real/Sim 보정 승인 근거의 Scene 또는 카메라가 다릅니다. 재정합 또는 새 분석이 필요합니다.')
         return Path(correction['path']).parent/FILENAME, 'explicit', correction['effective_sha256']
-    if explicit:
-        # An operator chose joint calibration only. A previous Scene P2 is not consent.
-        return None
-    packaged = (root / FILENAME, 'scene', profile_sha256) if profile_sha256 else None
-    if source and selected and set(selected['roles']) == {'leader'}:
-        return packaged
-    if selected is not None or bound is not None:
-        if not selected:
-            raise ValueError('Scene에 사용할 장치 보정본을 직접 선택하세요.')
-        if bound != reference(selected):
-            # A new Leader alone never changes a Follower reference. Check the
-            # original record by its verified digest rather than the folder name.
-            if not bound or not _same_follower(bound, selected):
-                raise ValueError('Scene과 선택한 장치 보정본이 다릅니다. 관절 보정본과 오차 보정 끄기를 직접 선택하세요.')
-        if bool(packaged) != bool(selected['effective']) or (packaged and profile_sha256 != selected['effective_sha256']):
-            raise ValueError('Scene의 Sim / Real 오차 보정과 승인된 보정본이 다릅니다.')
-    if packaged or selected:
-        return packaged
-    if configuration and Path(configuration).is_file():
-        # Legacy approvals belong to this explicitly bound configuration only.
-        local = device_profile_path(configuration)
-        if local.is_file():
+    packaged = (root / snapshot[0], 'scene', snapshot[1]) if snapshot else None
+    if selected is None:
+        if bound:
+            raise ValueError('Scene에 사용할 하드웨어 캘리브레이션을 선택하세요.')
+        if packaged:
+            return packaged
+    else:
+        if not packaged:
+            if selected.get('effective') and not explicit:
+                raise ValueError('선택한 장치의 보정이 이 Scene에 없습니다. 직접 보정본을 선택하거나 끄세요.')
+            return None
+        if source and set(selected['roles']) == {'leader'}:
+            return packaged
+        # The Scene owns the snapshot. A Leader-only revision need not reopen the
+        # former hardware directory. Never import a different arm's correction.
+        if selected.get('effective') and selected.get('effective_sha256') == snapshot[1]:
+            return packaged
+        if bound and 'follower' in selected['roles']:
+            from scene_contract.so101 import PrecisionMapper
             from real2sim_builder.device_calibration import load_device_profile
-            record = load_device_profile(local)
-            if record['device_id'] != Path(configuration).parent.name:
-                raise ValueError('다른 장치에 승인된 Sim / Real 오차 보정입니다.')
-            return local, 'device', file_sha256(local)
+            record = load_device_profile(packaged[0], expected_sha256=snapshot[1])
+            if record.get('scene_fit') and record.get('inverse_approved') is False:
+                follower = selected['roles']['follower']
+                if (record.get('camera_sha256') and record['camera_sha256'] == selected['input_sha256'].get('camera_config')
+                        and record['device_id'] == follower['device']['id']
+                        and record['mapping_identity'] == _mapping_identity(PrecisionMapper(follower['profile']).metadata())):
+                    return packaged
+        if explicit:
+            return None
+        raise ValueError('Scene과 하드웨어의 Real/Sim 보정이 다릅니다. 보정본을 선택하거나 보정을 끄세요.')
     return None
 
 
-def pipeline_profile(package, device_path, *, configuration=None, archived=False, source=False, **choices):
-    """All live stages use the sealed snapshot. Never guess a device from a folder name."""
-    bound = getattr(package, 'scene', {}).get('validation', {}).get('calibration_set')
-    profile_sha256 = next((item.sha256 for item in package.files if item.path == FILENAME), None)
-    result = resolve_scene_profile(package.root, bound, profile_sha256, configuration=configuration, source=source, **choices)
-    if result or not archived or bound is not None:
-        return result
-    # Historical inventory only. Never used for a live device or new execution.
-    for anchor in (configuration, device_path):
-        if anchor is not None and (local := device_profile_path(anchor)).is_file():
-            return local, 'device', None
-
-    anchor = Path(configuration or device_path)
-    devices = next((folder for folder in anchor.parents if folder.name == 'devices'), None)
-    if devices is None:
-        scenes = next((folder for folder in package.root.parents if folder.name == 'scenes'), None)
-        if scenes is not None:
-            devices = scenes.parent / 'devices'
-    if devices is not None:
-        default = devices / 'so-101-device' / FILENAME
-        if default.is_file():
-            return default, 'device', None
-    return None
+def pipeline_profile(package, *, configuration=None, source=False, **choices):
+    bound = package.scene.get('validation', {}).get('calibration_set')
+    return resolve_scene_profile(package.root, bound, scene_correction(package.files),
+                                 configuration=configuration, source=source, **choices)
 
 
 def pipeline_joint_adapter(plan, *, precision_mapper=None):
@@ -169,17 +136,15 @@ def pipeline_joint_adapter(plan, *, precision_mapper=None):
     entry = plan.resolved_inputs.get('device_effective_calibration')
     if not enabled or entry is None:
         if physical:
-            raise ValueError('실물 정책 명령에는 역변환을 승인한 P2를 선택하세요.')
+            raise ValueError('실물 정책 명령에는 역변환을 승인한 Real/Sim 보정을 선택하세요.')
         return None, {'enabled': False, 'reason': 'profile_missing' if enabled else 'disabled'}
     from real2sim_builder.device_calibration import load_device_profile
 
     path = Path(entry['path'])
     sha256 = entry['files'][path.name]
     record = load_device_profile(path, expected_sha256=sha256)
-    # Legacy plans can still be opened and inspected. Constructing the physical
-    # command adapter requires explicit approval of this exact inverse.
     if physical and record.get('inverse_approved') is not True:
-        raise ValueError('실물 구동 전 선택한 P2의 역변환을 별도로 검증하고 승인하세요.')
+        raise ValueError('실물 구동 전 선택한 Real/Sim 보정의 역변환을 별도로 검증하고 승인하세요.')
     package = plan.scene
     if precision_mapper is None and entry.get('source') == 'explicit':
         from scene_contract.so101 import PrecisionMapper

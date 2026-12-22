@@ -115,30 +115,13 @@ def save_materials(arguments):
     return result
 
 
-def _resolve_device_model(project, configured):
-    """Recover a missing content-addressed export from the pinned rig's verified source."""
-    from real2sim_builder.evidence import load_robot_rig, resolve_robot_rig_manifest
-    path = Path(configured)
-    selection = project.info.get('robot_rig') or {}
-    if path.exists() or not selection.get('sha256'):
-        return configured
-    asset = next((parent for parent in path.parents if parent.parent.name == 'assets'), None)
-    if asset is None or len(asset.name) != 64:
-        return configured
-    manifest = resolve_robot_rig_manifest(project, selection['path'], selection['sha256'])
-    rig = load_robot_rig(manifest)
-    if rig['source_robot_sha256'] == asset.name:
-        return str(manifest.parent / rig['source_robot'])
-    return configured
-
-
 def calibration_options(workspace):
-    from scene_contract.calibration_set import read_set
+    from scene_contract.calibration_set import calibration_summary
     from ..robot.registration import catalog_configurations
     rows = []
     for path, _ in catalog_configurations(workspace, check_inputs=False):
         try:
-            record = read_set(path)
+            record = calibration_summary(path)
             if record:
                 roles = '+'.join(sorted(k.title() for k in record['roles']))
                 rows.append(dict(path=str(path),label=f"{path.parent.name} · {roles} · {record['revision']}",
@@ -155,13 +138,14 @@ def real_sim_setup(workspace,project,scene,engine,*,calibration_configuration=No
     from real2sim_builder.files import read
     from ..robot.registration import bound_configuration
     project = Project(project, read_only=True)
-    scene, settings_path, bound, profile_sha = resolve_registered_pose(project, scene, engine, with_calibration=True)
+    scene, settings_path, bound, snapshot = resolve_registered_pose(project, scene, engine, with_calibration=True)
     config = Path(calibration_configuration).resolve() if calibration_configuration else bound_configuration(project.root,workspace)
     if config is None:raise ValueError('장치 구성이 없습니다. Scene Prepare의 장치 설정을 먼저 저장하세요.')
     data=read(config);keys=('device_profile','calibration_profile','leader_device_profile','leader_calibration_profile','camera_config','robot_model','source_robot_model');inputs={k:str((config.parent/v).resolve())for k,v in data['inputs'].items()if k in keys}
     required={'device_profile','calibration_profile','camera_config','robot_model'}
-    if not required<=inputs.keys():raise ValueError('Follower의 Model/Precision/Camera 구성을 확인하세요.')
-    inputs['robot_model'] = _resolve_device_model(project, inputs['robot_model'])
+    if not required<=inputs.keys():raise ValueError('Follower의 모델·하드웨어 캘리브레이션·카메라 구성을 확인하세요.')
+    if not Path(inputs['robot_model']).is_file():
+        raise FileNotFoundError(inputs['robot_model'])
     settings=(project.root/settings_path).resolve()
     if not settings.is_relative_to(project.root):raise ValueError('Scene engine settings escaped selected Project')
     values=read(settings)
@@ -177,13 +161,13 @@ def real_sim_setup(workspace,project,scene,engine,*,calibration_configuration=No
     approved = None
     if p2_configuration:
         if not calibration_configuration or not (approved := read_set(p2_configuration)):
-            raise ValueError('P2를 적용할 관절 보정본과 승인된 오차 보정을 선택하세요.')
+            raise ValueError('하드웨어 캘리브레이션과 승인된 Real/Sim 보정 캘리브레이션을 선택하세요.')
         inputs['p2_configuration'] = str(p2_configuration)
     if not enabled:
         recipe['execution']['device_effective_enabled'] = False
-    selection = resolve_scene_profile(scene.parent, bound, profile_sha, configuration=config,
+    selection = resolve_scene_profile(scene.parent, bound, snapshot, configuration=config,
                                       explicit=bool(calibration_configuration), correction=approved, enabled=enabled)
-    correction = {'available': False}
+    correction = {'available': False, 'reason': 'Scene에 영상 보정 없음' if enabled else '보정 전 녹화 모드'}
     if selection:
         profile_path, _, expected = selection
         profile = load_device_profile(profile_path,expected_sha256=expected)
@@ -191,7 +175,9 @@ def real_sim_setup(workspace,project,scene,engine,*,calibration_configuration=No
             inputs['device_effective_calibration'] = str(profile_path)
         correction = {'available': True, 'enabled': True, 'name': profile['profile_name']}
     if ref := data.get('calibration_set'):
+        from ..robot.p2_video import recording_blocker
         correction['calibration_set'] = ref
+        correction['recording_blocked'] = recording_blocker(bound, snapshot, ref)
     return {'project':str(project.root),'name':project.info['name'],'recipe':recipe,'configuration':str(config),
         'joint_correction':correction,'setup_ms':(time.monotonic_ns()-begin)/1e6,'asset_integrity':'CHECKED_AT_PREPARE'}
 
@@ -200,6 +186,13 @@ def execute(operation,arguments):
     if operation=='session_precision_bind':
         from ..robot.sdk_calibration import bind_project
         return {'path':str(bind_project(**arguments)), 'project':arguments['project']}
+    if operation in ('session_refine_preview', 'session_refine_scene'):
+        from ..robot.recording_refit import prepare_review, refine_review
+        source = arguments['project'], arguments['scene'], arguments['recording']
+        if operation == 'session_refine_preview':
+            return prepare_review(*source)
+        keys = ('model', 'attempt', 'sheet_sha256', 'report_sha256')
+        return refine_review(*source, **{key: arguments[key] for key in keys})
     if operation=='session_execution_scenes':
         return {**execution_scenes(arguments['workspace']), 'calibration_options':calibration_options(arguments['workspace'])}
     if operation=='session_real_setup':return real_sim_setup(**arguments)

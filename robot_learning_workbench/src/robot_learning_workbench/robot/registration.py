@@ -1,7 +1,9 @@
 """Local SO101 configuration ownership and USB identity discovery, never activation."""
 from pathlib import Path
 import copy,re,uuid
+from scene_contract.naming import readable_name
 from ..data.native import file_sha256
+from ..recipe import output_conflict
 
 
 def discover():
@@ -46,11 +48,17 @@ def mapping_coordinates_equal(a,b):
     return coordinates_equal(a,b)
 
 
+def _create_device_directory(root):
+    try:
+        root.mkdir(parents=True)
+    except FileExistsError as error:
+        raise ValueError(output_conflict(root)) from error
+
+
 def save_configuration(workspace,name,recipe):
     from real2sim_builder.files import write
-    workspace=Path(workspace).resolve();slug=re.sub('[^a-z0-9]+','-',name.lower()).strip('-')or'so101'
-    from scene_contract.naming import reserve_directory
-    root=reserve_directory(workspace/'devices',slug)
+    root = Path(workspace).resolve()/'devices'/readable_name(name)
+    _create_device_directory(root)
     write(root/'capture.yaml',recipe);return root/'capture.yaml'
 
 
@@ -165,18 +173,14 @@ def recent_device_configuration(workspace, *, preferred=None):
     from real2sim_builder.files import read
     import yaml
 
+    if preferred:
+        return validate_device_configuration(workspace, preferred)
     devices = Path(workspace).resolve() / 'devices'
     try:
         recent = devices / read(devices/'.active_configuration.json')['path']
-    except (OSError, ValueError, KeyError, TypeError):
-        recent = None
-    for path in (preferred, recent, devices/'so-101-device/capture.yaml'):
-        if path:
-            try:
-                return validate_device_configuration(workspace, path)
-            except (OSError, ValueError, KeyError, TypeError, AttributeError, yaml.YAMLError):
-                continue
-    return None
+        return validate_device_configuration(workspace, recent)
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, yaml.YAMLError):
+        return None
 
 
 def activate_device_configuration(workspace, configuration, *, project=None):
@@ -207,9 +211,13 @@ def configure_selected(workspace,name,choices,*,existing=None):
     elif any(choices.get(key) in (None, '') for key in ('side', 'wrist')) or choices['side'] == choices['wrist']:
         raise ValueError('Choose distinct Side/Wrist cameras')
     devices = Path(workspace).resolve() / 'devices'
-    slug = re.sub('[^a-z0-9]+','-',name.lower()).strip('-') or 'so101'
+    slug = readable_name(name)
     root = devices / slug
     existing = Path(existing).resolve() if existing else None
+    path = root / 'capture.yaml'
+    updating = existing == path
+    if not updating and (root.exists() or root.is_symlink()):
+        raise ValueError(output_conflict(root))
     previous=read(existing)if existing else None;unchanged={}
     selected_roles = [role for role in ('leader','follower') if choices.get(role)]
     if choices['robot']=='so101':
@@ -230,23 +238,15 @@ def configure_selected(workspace,name,choices,*,existing=None):
     same_cameras_only = (previous is not None and choices['robot'] == 'cameras'
                          and not {'device_profile', 'leader_device_profile'} & previous['inputs'].keys())
     same_devices = same_pair or same_cameras_only
-    path = root / 'capture.yaml'
-    updating = existing == path
     if updating and not same_devices:
         raise ValueError('로봇 구성이 바뀌면 새 이름으로 저장하고 해당 장치의 보정을 준비하세요.')
     recipe={'schema_version':1,'stage':'scene_capture','inputs':{},'execution':{'device_source':'hardware'},'output':{'directory':str(Path(workspace).resolve()/'capture/new-session')}}
-    copied_profile = None
     if updating:
         recipe = copy.deepcopy(previous)
     elif same_pair:
         recipe=copy.deepcopy(previous);recipe.pop('engine',None);recipe['inputs'].pop('project',None);recipe['inputs'].pop('candidate',None)
         recipe['stage']='capture_session'if previous['stage']!='scene_capture'else'scene_capture'
         recipe['inputs']={k:str((existing.parent/v).resolve())for k,v in recipe['inputs'].items()}
-        from .effective_profile import device_profile_path, load_device_profile
-        old_profile = device_profile_path(existing)
-        if old_profile.is_file():
-            copied_profile = load_device_profile(old_profile)
-            copied_profile['device_id'] = root.name
     if direct:
         # A fresh pair is a calibration draft. Apply and Prepare still require
         # both SDK/Precision profiles and the selected model.
@@ -281,10 +281,7 @@ def configure_selected(workspace,name,choices,*,existing=None):
             raise ValueError('발행된 보정본의 모델·카메라는 고정됩니다. 새 장치 설정으로 등록하세요.')
         return existing
     if not updating:
-        try:
-            root.mkdir(parents=True, exist_ok=False)
-        except FileExistsError as error:
-            raise ValueError('이미 있는 구성 이름입니다. 저장 구성에서 선택하거나 새 이름을 입력하세요.') from error
+        _create_device_directory(root)
     if not direct and (not destination.is_file() or read(destination) != cameras):
         write(destination, cameras)
     if not updating and choices['robot']=='so101':
@@ -292,11 +289,9 @@ def configure_selected(workspace,name,choices,*,existing=None):
             if role not in selected_roles:continue
             if key in unchanged:recipe['inputs'][key]=unchanged[key];continue
             selected=choices[role];identifier='so101_'+role+'_'+re.sub('[^a-zA-Z0-9_-]','_',selected['serial'])
-            calibration=root/'calibration'/role/(identifier+'.json');calibration.parent.mkdir(parents=True)
+            calibration=root/'calibration'/role/(identifier+'.json')
             spec={'role':role,'usb_identity':{k:selected.get(k)for k in('serial','vid','pid')},'calibration_path':str(calibration),'sdk':{'id':identifier,'port':selected['path'],'use_degrees':True,'calibration_dir':str(calibration.parent)}}
             write(root/(role+'.json'),spec);recipe['inputs'][key]=str(root/(role+'.json'))
-    if copied_profile is not None:
-        write(device_profile_path(path), copied_profile)
     if not updating or recipe != previous:
         write(path, recipe)
     return path
@@ -308,7 +303,7 @@ def publish_calibration(workspace, source, destination, data, *, evidence=(), ef
     from tempfile import TemporaryDirectory
     from datetime import datetime, timezone
     from real2sim_builder.files import read
-    from scene_contract.calibration_set import SCHEMA, device_spec, read_set, reference
+    from scene_contract.calibration_set import HARDWARE_FILENAME, SCHEMA, device_spec, read_set, reference
     from scene_contract.effective_calibration import FILENAME
     from scene_contract.so101 import JOINTS
     from scene_contract.atomic import sync_directory, write_atomic_bytes
@@ -396,11 +391,11 @@ def publish_calibration(workspace, source, destination, data, *, evidence=(), ef
         record = dict(schema=SCHEMA, set_id=set_id, revision=revision, parent=reference(parent) if parent else None,
                       created_at=datetime.now(timezone.utc).isoformat(), joint_order=list(JOINTS), units='rad',
                       coordinates='real_model_rad', command='absolute_position', physical_verified=False,
-                      roles=roles, input_sha256=hashes, evidence=proof, effective=effective,
+                      roles=roles, input_sha256=hashes, evidence=proof,
                       effective_sha256=file_sha256(pending/FILENAME) if effective else None)
-        atomic_json(pending/'calibration.json',record)
-        ref = dict(set_id=set_id,revision=revision,sha256=file_sha256(pending/'calibration.json'),
-                   path=os.path.relpath(root/'calibration.json',base))
+        atomic_json(pending/HARDWARE_FILENAME,record)
+        ref = dict(set_id=set_id,revision=revision,sha256=file_sha256(pending/HARDWARE_FILENAME),
+                   path=os.path.relpath(root/HARDWARE_FILENAME,base))
         config['calibration_set'] = ref
         config['inputs'] = {k:os.path.relpath(v,base) for k,v in inputs.items()}
         config['output'] = {'directory':'../../capture/new-session'}

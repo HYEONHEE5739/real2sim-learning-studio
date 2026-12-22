@@ -22,13 +22,13 @@ def rollout_limits(options):
 
 
 def manual_score_eligible(execution, attempt):
-    """Older execute attempts may lack a count. Only explicit evidence rules out action."""
+    """Score only completed attempts with a recorded policy command."""
     detail = attempt.get('diagnostics', {})
     return (bool(attempt.get('episode_id')) and attempt.get('status') == 'unscored'
-            and detail.get('execution_mode', execution.get('mode')) == 'execute'
-            and detail.get('command_sent') is not False
+            and execution.get('mode') == detail.get('execution_mode') == 'execute'
+            and detail.get('command_sent') is True
             and detail.get('execution_outcome') != 'no_policy_action'
-            and detail.get('policy_actions') != 0)
+            and type(detail.get('policy_actions')) is int and detail['policy_actions'] > 0)
 
 
 def _policy_action_count(sent, kinds):
@@ -41,39 +41,6 @@ def _policy_action_count(sent, kinds):
             or not np.isin(kinds, [COMMAND_KINDS[k] for k in ('none', 'initial_hold', 'policy', 'gripper')]).all()):
         return None
     return int(np.count_nonzero(kinds == COMMAND_KINDS['policy']))
-
-
-def _legacy_policy_count(episode):
-    from .native import episode_group
-
-    # A successful promotion already established a nonempty policy interval.
-    if (episode.metadata.get('training_promotion') or {}).get('frame_range'):
-        return None
-    with episode_group(episode) as group:
-        events = group.get('obs/events') if group is not None else None
-        shapes = ((episode.num_frames,), (episode.num_frames, 1))
-        if events is None or any(key not in events or events[key].shape not in shapes
-                                 for key in ('command_sent', 'command_kind')):
-            return None
-        return _policy_action_count(events['command_sent'][()], events['command_kind'][()])
-
-
-def attempts_with_policy_counts(catalog, attempts):
-    """Recover missing per-episode counts in memory from older typed recordings."""
-    if catalog.execution.get('recording', {}).get('command_kinds') != COMMAND_KINDS:
-        return attempts
-    episodes = {ep.episode_id: ep for ep in catalog.episodes}
-    result = []
-    for attempt in attempts:
-        detail = attempt.get('diagnostics', {})
-        ep = episodes.get(attempt.get('episode_id'))
-        if (ep is not None and detail.get('policy_actions') is None
-                and manual_score_eligible(catalog.execution, attempt)):
-            count = _legacy_policy_count(ep)
-            if count is not None:
-                attempt = dict(attempt, diagnostics=dict(detail, policy_actions=count))
-        result.append(attempt)
-    return result
 
 
 def _manual_label(outcome, note, position, scene_identity):
@@ -424,7 +391,8 @@ class RealEvaluationRecording:
                            category=category, success_source='no_measured_task_verdict',
                            policy_checkpoint=checkpoint, policy_type=policy_type, engine='real',
                            task_instruction=instruction, steps=len(self.rows), command_sent=report.get('command_sent', False),
-                           execution_mode=report.get('mode'), gripper_command=report.get('motion'),
+                           execution_mode=report.get('mode'), execution_outcome=report.get('execution_outcome'),
+                           gripper_command=report.get('motion'),
                            device_identity=report.get('identity'), calibration=report.get('mapping'),
                            joint_correction=report.get('joint_correction'), camera_metadata=report.get('camera_metadata'),
                            policy_camera_projection_sha256=report.get('policy_camera_projection_sha256'))
@@ -450,7 +418,7 @@ class RealEvaluationRecording:
         if self.rows and not discard:
             command_kinds = [COMMAND_KINDS.get(row.get('command_kind', 'unknown' if row.get('command_sent') else 'none'),
                                                COMMAND_KINDS['unknown']) for row in self.rows]
-            if report.get('mode') == 'execute' and status == 'unscored' and not partial:
+            if report.get('mode') == 'execute' and source_status == 'EXECUTION_COMPLETED' and not partial:
                 diagnostics['policy_actions'] = _policy_action_count(
                     [row.get('command_sent') is True for row in self.rows], command_kinds)
                 diagnostics['training_promotion'] = self._promotion(segment, report, command_kinds)

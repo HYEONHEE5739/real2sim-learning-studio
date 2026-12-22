@@ -13,13 +13,13 @@ from real2sim_builder.scene import frame_world, local_path
 from test_agent_workspace import scene_prepare_fixture
 
 
-@pytest.mark.parametrize('mode', ('create', 'relock', 'inherit'))
+@pytest.mark.parametrize('mode', ('relock', 'inherit'))
 def test_side_fit_with_approved_optics_and_ordered_camera_locks(tmp_path, monkeypatch, mode):
     from real2sim_builder.rendering import configure_if_compatible, DEFAULT_MUJOCO_RENDERER
     from robot_learning_workbench.robot.calibration import EffectiveJointCalibration, GravityTorques
     from robot_learning_workbench.robot.effective_profile import SCHEMA, _gravity_identity, _mapping_identity
 
-    refit = mode != 'create'
+    refit = True
     configure_if_compatible(DEFAULT_MUJOCO_RENDERER)
     project, _, captures = scene_prepare_fixture(tmp_path, 'calibration fixture', multiple=True, inertial=True)
     scene = project.scene

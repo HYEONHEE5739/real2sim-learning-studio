@@ -1,5 +1,4 @@
 import copy,json
-import shutil
 from types import SimpleNamespace
 
 import yaml
@@ -32,49 +31,58 @@ def candidate_fixture(tmp_path):
     project.save_scene(scene);candidate=Candidate.create(project,'candidate_one');return project,candidate,model,mapping
 
 
-REPOSITORY = Path(__file__).resolve().parents[2]
+def observation_recipe(tmp_path, engine='mujoco', *, with_leader=False):
+    """Publish a synthetic Native revision and matching memory-only devices."""
+    from real2sim_builder.export import export_revision
+    from robot_learning_workbench.robot.calibration import EffectiveJointCalibration
+    from robot_learning_workbench.robot.effective_profile import approve_device_profile, configuration_mapping
+    from robot_learning_workbench.robot.registration import bind_configuration, save_configuration
+    from test_calibration_contract import fake_device_inputs
+    from test_mujoco_model import native_project
 
-POSE_REVISION = 'refit_001-cup-ids'
-POSE_SOURCE = REPOSITORY / 'workbench_runs/scenes/colorblock-pickplace/exports' / POSE_REVISION
-
-def saved_device_recipe(tmp_path):
-    """Use the checked-in references matching POSE_REVISION, never the active device."""
-    from test_calibration_contract import CURRENT, OLD, fake_device_inputs
-    from robot_learning_workbench.robot.calibration import capture_coordinate_profile
-    projection = json.loads((POSE_SOURCE/'effective_calibration.json').read_text())['side_camera']
+    workspace, project, _ = native_project(tmp_path)
+    scene = project.scene
+    model = project.root/scene['robot_model']['path']
     cameras = tmp_path/'cameras.json'
-    write(cameras, {'cameras': {name: dict(index_or_path=source, width=640, height=480, fps=30)
-                                for name, source in [('side', projection['camera_source']), ('wrist', 'memory:wrist')]}})
-    inputs = dict(robot_model=str(CURRENT), source_robot_model=str(OLD), camera_config=str(cameras))
+    write(cameras, {'cameras': {name: dict(index_or_path='memory:'+name, width=640, height=480, fps=30)
+                                for name in ('side','wrist')}})
+    inputs = dict(robot_model=str(model), camera_config=str(cameras))
     for role, prefix in (('follower', ''), ('leader', 'leader_')):
+        if prefix and not with_leader:
+            continue
         device, profile = fake_device_inputs(tmp_path, role)
-        if role == 'follower':
-            archived = json.loads((POSE_SOURCE/'calibration.json').read_text())['records']['follower_mapping']
-            mapping = capture_coordinate_profile(archived['parameters']['profile'])
-            mapping['identity']['port'] = json.loads(Path(device).read_text())['sdk']['port']
-            write(Path(profile), mapping)
-        inputs[prefix+'device_profile'] = device
-        inputs[prefix+'calibration_profile'] = profile
-    return dict(schema_version=1, stage='capture_session', inputs=inputs,
-                execution={'device_source':'memory'}, output={'directory':str(tmp_path/'session')})
-
-def copy_pose_revision(project):
-    from real2sim_builder.registration import register_export
-
-    destination = project.root / 'exports' / POSE_REVISION
-    shutil.copytree(POSE_SOURCE, destination)
-    return destination / 'scene.json', register_export(project, destination)
-
-def observation_recipe(tmp_path,engine='mujoco',*,config=None):
-    project=Project.create(tmp_path/'projects','Scene observation')
-    config=config or saved_device_recipe(tmp_path)
-    inputs={k:v for k,v in config['inputs'].items()if not k.startswith('leader')}
-    scene, record = copy_pose_revision(project)
-    engine_key = 'isaac' if engine == 'isaaclab' else engine
-    inputs.update(project=str(project.root), scene=str(scene),
-                  engine_config=str(project.root / record['engine_profiles'][engine_key]['pose']))
-    data={'schema_version':1,'stage':'paired_session','engine':engine,'inputs':inputs,'execution':{'device_source':'memory'},'output':{'directory':str(tmp_path/'observation')}}
-    path=tmp_path/'observation.yaml';path.write_text(yaml.safe_dump(data));return path,project,data
+        data = json.loads(Path(profile).read_text())
+        data['urdf_sha256'] = sha(model)
+        for joint, entry in data['joints'].items():
+            entry['limits'] = scene['robot_model']['mapping']['profile']['joints'][joint]['limits']
+        write(Path(profile), data)
+        inputs[prefix+'device_profile'], inputs[prefix+'calibration_profile'] = device, profile
+    config = dict(schema_version=1, stage='capture_session', inputs=inputs, execution={'device_source':'memory'},
+                  output={'directory':str(tmp_path/'session')})
+    path = save_configuration(workspace, 'Synthetic devices', config)
+    mapping = configuration_mapping(path)
+    scene['robot_model']['mapping'] = mapping
+    if with_leader:
+        bind_configuration(project.root, path, workspace)
+        correction = tmp_path/'correction.json'
+        EffectiveJointCalibration(offset_rad=(.01,0.,0.,0.,0.), urdf_sha256=sha(model),
+                                  mapping_sha256=mapping['sha256']).save(correction)
+        scene.setdefault('reconstruction_state', {})['device_joint_calibration'] = approve_device_profile(
+            path, correction, model, profile_name='Synthetic', publish=False)
+    project.save_scene(scene)
+    write(project.root/'working/validation/report.json', dict(passed=False,input_signature=project.signature()))
+    folder = project.root/'exports'/'native'
+    export_revision(project, destination=folder, allow_unvalidated=True, native_options={'initial_joint_rad':[0.]*6})
+    project = Project(project.root)
+    record, = project.info['execution_packages']
+    key = 'isaac' if engine=='isaaclab' else engine
+    data = dict(schema_version=1, stage='paired_session', engine=engine,
+                inputs=dict(inputs, project=str(project.root), scene=str(folder/'scene.json'),
+                            engine_config=str(project.root/record['engine_profiles'][key]['pose'])),
+                execution=config['execution'], output={'directory':str(tmp_path/'observation')})
+    recipe=tmp_path/'observation.yaml'
+    recipe.write_text(yaml.safe_dump(data))
+    return recipe,project,data
 
 
 def contact_placement_plan(second_xy):

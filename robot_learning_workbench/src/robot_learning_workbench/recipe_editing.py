@@ -9,7 +9,7 @@ def declared_scene_selection(inputs, base, revisions):
     """Recover the project and revision from either a project path or a saved package."""
     value = inputs.get('scene')
     path = str((Path(base) / value).resolve()) if isinstance(value, str) and value else None
-    exact = next((row for row in revisions if path and path in (row['scene'], row.get('previous_scene'))), None)
+    exact = next((row for row in revisions if path and path == row['scene']), None)
     project = exact['project'] if exact else path
     revision = inputs.get('scene_revision') or (exact['revision'] if exact else None)
     return path, project, revision

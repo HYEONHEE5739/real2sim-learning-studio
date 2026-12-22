@@ -179,6 +179,15 @@ def scene_prepare_fixture(tmp_path, name, *, multiple=False, inertial=False):
     return project, photos, captures
 
 
+def test_new_scene_discards_prior_visual_joint_correction(tmp_path):
+    from real2sim_builder import agent_workspace
+
+    project = Project.create(tmp_path/'scenes', 'new scene')
+    state = {'device_joint_calibration': {'profile_name':'different layout'}, 'calibration_set':{'revision':'other'}}
+    agent_workspace.bind_device_joint_calibration(project, {'reconstruction_state':state})
+    assert not state
+
+
 def test_initial_capture_uses_all_same_layout_and_excludes_other_pairs(tmp_path):
     from real2sim_builder.agent_workspace import _initial_captures
 
@@ -429,8 +438,7 @@ assert (folder/'metrics.json').is_file()
 
 
 @pytest.mark.parametrize('refit', [False, True])
-@pytest.mark.parametrize('legacy_inputs', [False, True])
-def test_workspace_prompt_and_image_arguments_reach_codex_exec(tmp_path, monkeypatch, refit, legacy_inputs):
+def test_workspace_prompt_and_image_arguments_reach_codex_exec(tmp_path, monkeypatch, refit):
     from types import SimpleNamespace
     from real2sim_builder import agent_workspace, codex_cli
 
@@ -439,7 +447,7 @@ def test_workspace_prompt_and_image_arguments_reach_codex_exec(tmp_path, monkeyp
     inputs.mkdir(parents=True)
     (inputs / 'AGENTS.md').write_text('Agent guide')
     context = {'refit': refit, 'attachments': ['side.png', 'wrist.png']}
-    portable = inputs / ('scenes/experiment' if legacy_inputs else 'project/root')
+    portable = inputs / 'project/root'
     attached = [portable / 'side.png']
     if not refit:
         context.update(phone_reference_ids=['phone_a', 'phone_b'], initial_capture_id='capture')
@@ -463,6 +471,7 @@ def test_workspace_prompt_and_image_arguments_reach_codex_exec(tmp_path, monkeyp
         prompt = prompt_file.read_text()
         expected = 'selected Real/Sim Captures' if refit else 'Use all phone views and the Memo'
         assert expected in prompt
+        assert ('Do not fit, import or submit image-based joint offsets' in prompt) == (not refit)
         assert [command[i + 1] for i, arg in enumerate(command) if arg == '--image'] == list(map(str, attached))
         assert 'model_instructions_file=' in ' '.join(command)
         assert f'"{inputs}"="read"' in ' '.join(command)
@@ -1410,54 +1419,20 @@ def _completed_validation(tmp_path, monkeypatch):
     return project, report, receipt_path, calls
 
 
-# SHA-256 written by the Builder at each release. These are receipt fixtures,
-# independent of today's validator source and its migration implementation.
-@pytest.mark.parametrize('previous_validator, accepted', [
-    pytest.param('d4cb0ac629e2a4b3ab20b495f0354e8a00754fc2fbe883a6b199e09fb2e68a6b', True, id='d91712f-pre-p2'),
-    pytest.param('c117c6b044722f91650e091cb564bb85b5f4d78a1cddacb3fc6a6ac382956375', True, id='b37869a'),
-    pytest.param('e2a685f86dab8a37b64ae80ba1c373638d10e30da50659579ca4bc2ac3334030', True, id='0c63516'),
-    pytest.param('c9f24309318cd3f4ab2841e8a89764a7fe7be3414a4700f4cc2b3fcdd0b2292a', True, id='9f15eba'),
-    pytest.param('4e026a2cf1a6d8c8817daa405b458ba78a059977549886d3ebd1f67d4ddea990', True, id='0005729'),
-    pytest.param('fa6a87a366db0174a0a452071f69f4da067cda20579731a7dca561e039e74b0f', True, id='ed7e9cb'),
-    pytest.param('0' * 64, False, id='unknown'),
-])
-def test_validated_workspace_receipt_accepts_only_audited_versions(tmp_path, monkeypatch, previous_validator, accepted):
-    from real2sim_builder import automation
-    from real2sim_builder.files import read
-
-    project, report, receipt_path, calls = _completed_validation(tmp_path, monkeypatch)
-    receipt = read(receipt_path)
-    # Completed legacy receipts also recorded the published checkpoint.
-    del receipt['validation_contract_version']
-    write(receipt_path, {**receipt, 'validator': previous_validator})
-    resumed = automation.reconstruct(Project(project.root), candidate='draft')
-    assert len(calls) == 1
-    if accepted:
-        assert resumed['status'] == 'DRAFT_READY', resumed.get('error')
-        assert resumed['review_package'] == report['review_package']
-    else:
-        assert resumed['status'] == 'FAILED'
-        assert 'Validation code changed' in resumed['error']
-
-
-@pytest.mark.parametrize('contract_change', ['unchanged', 'newer', 'malformed'])
+@pytest.mark.parametrize('contract_change', ['unchanged', 'newer', 'missing', 'malformed'])
 def test_validated_workspace_receipt_uses_semantic_contract(tmp_path, monkeypatch, contract_change):
     from real2sim_builder import automation
     from real2sim_builder.files import read
-    from real2sim_builder.workspace_fingerprints import validation_identity
 
     project, report, receipt_path, calls = _completed_validation(tmp_path, monkeypatch)
     receipt = read(receipt_path)
-    assert receipt['validator'] == validation_identity()
+    assert 'validator' not in receipt
     version = receipt['validation_contract_version']
     assert isinstance(version, str) and version
-    if contract_change == 'unchanged':
-        # A release with only implementation changes recorded a different source SHA.
-        receipt['validator'] = 'e' * 64
-    elif contract_change == 'newer':
-        receipt['validation_contract_version'] = 'unsupported-version'
-    else:
-        receipt['validation_contract_version'] = None
+    if contract_change == 'missing':
+        del receipt['validation_contract_version']
+    elif contract_change != 'unchanged':
+        receipt['validation_contract_version'] = 'unsupported-version' if contract_change == 'newer' else None
     write(receipt_path, receipt)
 
     resumed = automation.reconstruct(Project(project.root), candidate='draft')

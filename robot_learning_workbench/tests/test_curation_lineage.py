@@ -351,17 +351,19 @@ def dataset(root,stage='source', *, count=3):
         segment.commit()
     return native.load_catalog(root)
 
-def test_managed_versions_use_original_root_and_allow_excluded_episode_back(tmp_path):
+def test_managed_versions_use_original_root_and_require_opened_revision(tmp_path):
     from robot_learning_workbench.data.revisions import save_revision,editor_state,list_revisions
     workspace=tmp_path/'space';source=dataset(workspace/'source/demo1')
     before={p:native.file_sha256(p)for p in source.root.rglob('*')if p.is_file()}
     first=save_revision(workspace,source.root,'기본선별',exclude=['e1'],frame_ranges={'e0':(1,4)})['all']
-    assert first.root==workspace/'curation/source/demo1/기본선별_r001.json'
+    assert first.root==workspace/'curation/source-demo1/기본선별_r001.json'
     state=editor_state(first.root)
     assert len(state['original'].episodes)==3 and len(state['selection'].episodes)==2
     assert state['original'].root==source.root
     assert state['name']=='기본선별' and state['number']==1
-    second=save_revision(workspace,source.root,state['name'],parent=first.root,exclude=['e2'],frame_ranges={'e0':(0,6)})['all']
+    with pytest.raises(native.DataError, match='이미 있는 이름입니다'):
+        save_revision(workspace, source.root, state['name'], exclude=['e2'])
+    second=save_revision(workspace,first.root,state['name'],exclude=['e2'],frame_ranges={'e0':(2,4)})['all']
     assert second.root.name=='기본선별_r002.json'
     document=json.loads(second.root.read_text())
     assert (second.root.parent/document['source']['path']).resolve()==source.root
@@ -369,8 +371,11 @@ def test_managed_versions_use_original_root_and_allow_excluded_episode_back(tmp_
     assert [r['number']for r in list_revisions(workspace,source.root)]==[2,1]
     first.root.unlink()  # The next revision never needs the previous JSON to read data.
     reopened=native.load_catalog(second.root)
-    assert [ep.episode_id for ep in reopened.episodes]==['e0','e1']
-    assert reopened.episodes[0].start==0 and reopened.episodes[0].stop==6
+    assert [ep.episode_id for ep in reopened.episodes]==['e0']
+    assert reopened.episodes[0].start==2 and reopened.episodes[0].stop==4
+    fresh = save_revision(workspace, source.root, '새선별', exclude=['e2'])['all']
+    assert [ep.episode_id for ep in fresh.episodes] == ['e0', 'e1']
+    assert fresh.episodes[0].start == 0
     assert before=={p:native.file_sha256(p)for p in source.root.rglob('*')if p.is_file()}
 
 @pytest.mark.parametrize('stage',['source','annotation','datagen','lerobot'])
@@ -382,7 +387,7 @@ def test_revisions_are_grouped_by_original_dataset_kind(tmp_path,stage):
         from robot_learning_workbench.data.lerobot import materialize
         source=native.load_catalog(materialize(source,workspace/'dataset/official'))
     revision=save_revision(workspace,source.root,'clean')['all']
-    assert revision.root.parent==workspace/'curation'/stage/source.root.name
+    assert revision.root.parent==workspace/'curation'/f'{stage}-{source.root.name}'
     assert native.load_catalog(revision.root).kind=='curated'
 
 def test_same_named_external_datasets_do_not_mix_revision_lists(tmp_path):
@@ -399,10 +404,48 @@ def test_concurrent_saves_never_overwrite_a_version(tmp_path):
     from concurrent.futures import ThreadPoolExecutor
     from robot_learning_workbench.data.revisions import save_revision
     workspace=tmp_path/'space';source=dataset(workspace/'datagen/demo','datagen')
+    def save(_):
+        try:
+            return save_revision(workspace,source.root,'clean')['all'].root
+        except native.DataError as error:
+            assert error.code == 'OUTPUT_EXISTS'
     with ThreadPoolExecutor(max_workers=3)as pool:
-        paths=list(pool.map(lambda _:save_revision(workspace,source.root,'clean')['all'].root,range(3)))
-    assert sorted(p.name for p in paths)==['clean_r001.json','clean_r002.json','clean_r003.json']
-    assert all(len(native.load_catalog(p).episodes)==3 for p in paths)
+        first, = filter(None, pool.map(save,range(3)))
+    assert first.name == 'clean_r001.json' and len(native.load_catalog(first).episodes) == 3
+    assert list(first.parent.iterdir()) == [first]
+    first.unlink()
+    assert save(0) == first
+
+def test_recreated_revision_rejects_stale_editor_and_broken_links(tmp_path):
+    workspace = tmp_path/'space'
+    source = dataset(workspace/'source/demo')
+    with pytest.raises(native.DataError):
+        revisions.save_revision(workspace, source, ' .hidden')
+    original = revisions.save_revision(workspace, source, 'clean')['all']
+    expected = revisions.revision_choices(workspace, original)['revision']['identity']
+    original.root.unlink()
+    original.root.symlink_to(tmp_path/'missing')
+    with pytest.raises(native.DataError, match='이미 있는 이름입니다') as conflict:
+        revisions.save_revision(workspace, source, 'clean')
+    assert str(original.root) in str(conflict.value) and not (tmp_path/'missing').exists()
+    original.root.unlink()
+    current = revisions.save_revision(workspace, source, 'clean')['all']
+    with pytest.raises(native.DataError, match='변경'):
+        revisions.save_revision(workspace, current.root, 'clean', expected_selection=expected)
+    assert list(current.root.parent.iterdir()) == [current.root]
+
+
+def test_new_revision_cannot_reuse_a_split_or_empty_folder(tmp_path):
+    workspace=tmp_path/'space';source=dataset(workspace/'source/demo')
+    folder=workspace/'curation/source-demo/clean_r001'
+    folder.mkdir(parents=True)
+    with pytest.raises(native.DataError,match='이미 있는 이름입니다'):
+        revisions.save_revision(workspace,source,'clean')
+    folder.rmdir()
+    first = revisions.save_revision(workspace,source,'clean')['all']
+    with pytest.raises(native.DataError,match='이미 있는 이름입니다'):
+        revisions.save_revision(workspace,source,'clean',splits={'train':['e0','e1'],'val':['e2']})
+    assert list(first.root.parent.iterdir()) == [first.root]
 
 def test_editor_opens_only_the_selected_dataset(tmp_path):
     from robot_learning_workbench.data.revisions import save_revision,editor_catalog
@@ -678,7 +721,7 @@ def test_split_saves_only_each_role_and_preserves_trim_original_and_input_contra
     assert set(saved)=={'train','val'}
     for role,id_,interval in [('train','e0',(1,4)),('val','e2',(0,6))]:
         catalog=native.load_catalog(saved[role].root)
-        assert saved[role].root==workspace/f'curation/source/demo/selected_r001/{role}.json'
+        assert saved[role].root==workspace/f'curation/source-demo/selected_r001/{role}.json'
         assert [(ep.episode_id,ep.start,ep.stop)for ep in catalog.episodes]==[(id_,*interval)]
         assert catalog.splits=={role:[id_]}
         assert revisions.editor_catalog(workspace,catalog)['inspection']['episodes'][0]['episode_id']==id_
@@ -693,15 +736,15 @@ def test_mixed_assigned_and_blank_split_is_not_silently_dropped(tmp_path):
     assert not revisions.list_revisions(workspace,source)
 
 def test_failed_second_split_never_publishes_the_first(tmp_path,monkeypatch):
-    workspace=tmp_path/'space';source=split_revision_datasets_dataset(workspace/'source/demo');write=curation.save_curation
+    workspace=tmp_path/'space';source=split_revision_datasets_dataset(workspace/'source/demo');write=curation._publish_curation
     def fail(path,*args,**kwargs):
         if Path(path).name=='val.json':raise OSError('controlled full disk')
         return write(path,*args,**kwargs)
-    monkeypatch.setattr(curation,'save_curation',fail)
+    monkeypatch.setattr(curation,'_publish_curation',fail)
     with pytest.raises(OSError,match='controlled full disk'):
         revisions.save_revision(workspace,source,'selected',splits={'train':['e0','e1'],'val':['e2']})
     assert not revisions.list_revisions(workspace,source)
-    folder=workspace/'curation/source/demo'
+    folder=workspace/'curation/source-demo'
     assert not list(folder.glob('.pending-*')) and not(folder/'selected_r001').exists()
 
 def test_split_child_does_not_depend_on_previous_revision_and_keeps_one_role(tmp_path):
@@ -719,14 +762,15 @@ def test_split_child_does_not_depend_on_previous_revision_and_keeps_one_role(tmp
 def test_concurrent_split_saves_publish_distinct_complete_versions(tmp_path):
     from concurrent.futures import ThreadPoolExecutor
     workspace=tmp_path/'space';source=split_revision_datasets_dataset(workspace/'source/demo')
-    def save(_):return revisions.save_revision(workspace,source,'selected',splits={'train':['e0','e1'],'val':['e2']})
+    parent=revisions.save_revision(workspace,source,'selected')['all']
+    def save(_):return revisions.save_revision(workspace,parent,'selected',splits={'train':['e0','e1'],'val':['e2']})
     with ThreadPoolExecutor(max_workers=3)as pool:groups=list(pool.map(save,range(3)))
-    assert {saved['train'].root.parent.name for saved in groups}=={'selected_r001','selected_r002','selected_r003'}
+    assert {saved['train'].root.parent.name for saved in groups}=={'selected_r002','selected_r003','selected_r004'}
     assert all(len(saved['train'].episodes)==2 and len(saved['val'].episodes)==1 for saved in groups)
 
 def test_legacy_combined_revision_remains_readable_and_resaves_as_two_files(tmp_path):
     workspace=tmp_path/'space';source=split_revision_datasets_dataset(workspace/'source/demo')
-    old_path=workspace/'curation/source/demo/selected_r001.json'
+    old_path=workspace/'curation/source-demo/selected_r001.json'
     old=curation.save_curation(old_path,source,splits={'train':['e0','e1'],'val':['e2']},revision={'name':'selected','number':1})
     before=native.file_sha256(old_path)
     saved=revisions.save_revision(workspace,old,'selected')
@@ -809,7 +853,7 @@ def test_manual_label_updates_review_without_rewriting_native_result(tmp_path):
         section = run.segment('real')
         claim = run.claim_attempt(section)
         section.write_episode(episode(), episode_id='observed', metadata={'success': None})
-        section.record_attempt(claim, status='unscored', episode_id='observed')
+        section.record_attempt(claim, status='unscored', episode_id='observed', diagnostics={'execution_mode': 'execute', 'command_sent': True, 'policy_actions': 1})
         section.commit()
     before = {p: p.read_bytes() for p in run.root.rglob('*') if p.is_file()}
     changed = save_manual_label(run.root, 'observed', outcome='drop_failure', note='Reviewed', expected_version=0)
@@ -836,7 +880,7 @@ def test_replaced_real_run_rejects_stale_label_and_grid_even_at_equal_version(tm
             section = run.segment('real')
             claim = run.claim_attempt(section)
             section.write_episode(episode(), episode_id='observed', metadata={'success': None})
-            section.record_attempt(claim, status='unscored', episode_id='observed')
+            section.record_attempt(claim, status='unscored', episode_id='observed', diagnostics={'execution_mode': 'execute', 'command_sent': True, 'policy_actions': 1})
             section.commit()
         return save_manual_label(root, 'observed', outcome='drop_failure', expected_version=0)
 
@@ -852,7 +896,7 @@ def test_replaced_real_run_rejects_stale_label_and_grid_even_at_equal_version(tm
     for identity, version in [(old['dataset_identity'], 1), (current['dataset_identity'], 0)]:
         with pytest.raises(ValueError, match='identity|version'):
             save_target_drafts(root, None, None, object_id='red', frame='world', bounds_m=None, bins=2,
-                               cell=[0, 0], radius_m=.01, destination=tmp_path / 'new.yaml', task_modules=None,
+                               regions=[dict(cell=[0, 0], radius_m=.01)], destination=tmp_path / 'new.yaml', task_modules=None,
                                expected_identity=identity, expected_label_version=version)
     assert before == {p: file_sha256(p) for p in tmp_path.rglob('*') if p.is_file()}
 
@@ -897,7 +941,8 @@ def test_real_scores_share_dispatch_evidence_and_preserve_manual_notes(tmp_path)
                 'command_sent': torch.ones(len(kinds), dtype=torch.bool),
                 'command_kind': torch.tensor([COMMAND_KINDS[key] for key in kinds], dtype=torch.uint8),
             }
-            detail = {'success': None, 'command_sent': True, 'execution_mode': 'execute'}
+            detail = {'success': None, 'command_sent': True, 'execution_mode': 'execute',
+                      'policy_actions': kinds.count('policy')}
             if status == 'failure':
                 detail.update(success=False, failure_reason='serial_timeout')
             segment.write_episode(sample, episode_id=name, metadata=detail)
@@ -914,9 +959,8 @@ def test_real_scores_share_dispatch_evidence_and_preserve_manual_notes(tmp_path)
     assert curation.filter_episodes(run.root, recorded_success=True) == ('normal',)
     assert review['evaluation']['manual']['scored'] == 1
     original = n.history(run.root)
-    assert all('policy_actions' not in row['diagnostics'] for row in original)
-    assert curation.evaluation_summary(cfg, original, labels={key: row['manual_label'] for key, row in rows.items()},
-                                      catalog=load_catalog(run.root)) == review['evaluation']
+    assert [row['diagnostics']['policy_actions'] for row in original] == [0, 1, 1]
+    assert curation.evaluation_summary(cfg, original, labels={key: row['manual_label'] for key, row in rows.items()}) == review['evaluation']
     scene = SimpleNamespace(identity=SceneIdentity(**cfg['scene_identity']), scene={
         'objects': {'red': {}}, 'frames': {'world': {'parent': None, 'state': 'reference',
                                                     'T_parent_from_frame': np.eye(4).tolist()}}})
@@ -925,13 +969,39 @@ def test_real_scores_share_dispatch_evidence_and_preserve_manual_notes(tmp_path)
         'held': None, 'failed': None, 'normal': 'success'}
 
 
-def test_real_score_excludes_confirmed_no_action_but_preserves_unknown_history():
-    evidence = {'legacy': {}, 'sent': {'policy_actions': 2}, 'held': {'policy_actions': 0},
-                'idle': {'command_sent': False}, 'dry': {'execution_outcome': 'no_policy_action'}}
+@pytest.mark.parametrize('status, outcome, eligible', [
+    ('EXECUTION_COMPLETED', 'policy_actions_sent', True),
+    ('EXECUTION_COMPLETED', 'no_policy_action', False),
+    ('UNKNOWN', 'policy_actions_sent', False),
+])
+def test_real_scoring_uses_recorded_completion_and_round_outcome(tmp_path, status, outcome, eligible):
+    from robot_learning_workbench.data.real_evaluation import RealEvaluationRecording, manual_score_eligible
+
+    recording = RealEvaluationRecording(SimpleNamespace(output_path=tmp_path/'eval', effective_settings={'execution': {}}))
+    try:
+        recording.add(dict(timestamp_ns=1, q_measured=[0.] * 6, command_sent=True, command_kind='policy',
+                           policy_action_model_rad=[.1] * 6, policy_observation_model_rad=[0.] * 6), {})
+        recording.save(dict(mode='execute', status=status, command_sent=True, execution_outcome=outcome))
+    finally:
+        recording.close()
+    attempt, = n.history(tmp_path/'eval', require_final=True)
+    assert attempt['diagnostics']['execution_outcome'] == outcome
+    assert manual_score_eligible(n.load_catalog(tmp_path/'eval').execution, attempt) is eligible
+
+
+def test_real_score_requires_positive_policy_action_count():
+    sent = {'execution_mode': 'execute', 'command_sent': True, 'policy_actions': 2}
+    evidence = {'sent': sent, 'invalid': dict(sent, policy_actions=True), 'held': dict(sent, policy_actions=0),
+                'missing_mode': {'policy_actions': 1, 'command_sent': True},
+                'missing_command': {'execution_mode': 'execute', 'policy_actions': 1},
+                'observe': dict(sent, execution_mode='observe_only'), 'idle': dict(sent, command_sent=False),
+                'dry': dict(sent, execution_outcome='no_policy_action')}
     attempts = [dict(episode_id=key, status='unscored', diagnostics=detail) for key, detail in evidence.items()]
     labels = {key: {'outcome': 'success'} for key in evidence}
     summary = curation.evaluation_summary({'stage': 'real_evaluation', 'mode': 'execute'}, attempts, labels=labels)
-    assert summary['manual']['scored'] == summary['manual']['successes'] == 2
+    assert summary['manual']['scored'] == summary['manual']['successes'] == 1
+    dry = curation.evaluation_summary({'stage': 'real_evaluation', 'mode': 'observe_only'}, attempts, labels=labels)
+    assert dry['manual']['scored'] == 0
 
 
 def test_far_failure_cells_make_distinct_drafts_with_original_annotation():
@@ -990,13 +1060,13 @@ def test_target_datagen_draft_retains_only_active_input_identities(tmp_path, pre
 
 def test_manual_outcome_summary_keeps_observation_and_infrastructure_results_separate():
     attempts = [
-        {'episode_id': 'a', 'status': 'unscored', 'diagnostics': {'execution_mode': 'execute'}},
-        {'episode_id': 'b', 'status': 'unscored', 'diagnostics': {'execution_mode': 'execute'}},
+        {'episode_id': 'a', 'status': 'unscored', 'diagnostics': {'execution_mode': 'execute', 'command_sent': True, 'policy_actions': 1}},
+        {'episode_id': 'b', 'status': 'unscored', 'diagnostics': {'execution_mode': 'execute', 'command_sent': True, 'policy_actions': 1}},
         {'episode_id': 'dry', 'status': 'unscored', 'diagnostics': {'execution_mode': 'observe_only'}},
         {'episode_id': 'err', 'status': 'failure', 'diagnostics': {'failure_reason': 'serial_timeout'}},
     ]
     labels = {'a': {'outcome': 'success'}, 'dry': {'outcome': 'success'}, 'err': {'outcome': 'other'}}
-    summary = curation.evaluation_summary({'stage': 'real_evaluation'}, attempts, labels=labels)
+    summary = curation.evaluation_summary({'stage': 'real_evaluation', 'mode': 'execute'}, attempts, labels=labels)
     assert summary['manual'] == {'scored': 1, 'successes': 1, 'unscored': 1,
                                   'failure_reasons': {}, 'success_rate': 1.}
     assert summary['unscored'] == 3
@@ -1074,6 +1144,7 @@ def test_multiple_failure_cells_preview_save_and_recheck(tmp_path):
     collision.write_text('existing')
     blocked = save_target_drafts(**args, expected_plan=plan)
     assert not any(row['saved'] for row in blocked['regions'])
+    assert str(collision) in blocked['regions'][1]['error']
     assert collision.read_text() == 'existing' and not Path(first['path']).exists()
     collision.unlink()
     result = save_target_drafts(**args, expected_plan=plan)

@@ -306,7 +306,7 @@ class Follower:
             raw = self.bus.sync_read('Present_Position', normalize=False)
             end = stamp()
             self.last_raw = dict(raw)
-            measured = self.precision_mapper.raw_to_observation(raw, motor_specs=self.motor_specs)
+            measured = self.precision_mapper.raw_to_observation(raw)
             return measured, {'start':start, 'end':end}
         except BaseException as exc: raise DeviceError('read',str(exc),effect='not_applied') from exc
 

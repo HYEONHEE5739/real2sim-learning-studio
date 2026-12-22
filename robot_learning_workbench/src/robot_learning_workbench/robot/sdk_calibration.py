@@ -8,7 +8,7 @@ import json
 import sys
 from contextlib import contextmanager
 from scene_contract.so101 import (
-    MANUAL_SWEEPS, RAW_SWEEP, JOINTS, PrecisionMapper, encoder_rad_per_count,
+    RAW_SWEEP, JOINTS, PrecisionMapper, encoder_rad_per_count,
     joint_specs, load_profile, unwrap,
 )
 from ..data.native import atomic_json, file_sha256, digest, read_json
@@ -602,9 +602,7 @@ def _measured(inputs,prefix):
     try:
         role = 'leader' if prefix else 'follower'
         profile = load_profile(inputs[prefix+'calibration_profile'],role=role)
-        # load_profile has already verified the six rows and the evidence for
-        # the recorded procedure, including held-out angles on older profiles.
-        if profile.get('procedure') not in MANUAL_SWEEPS:
+        if profile.get('procedure') != RAW_SWEEP:
             return False
         spec = read(inputs[prefix+'device_profile'])
         calibration = (Path(inputs[prefix+'device_profile']).parent/spec['calibration_path']).resolve()

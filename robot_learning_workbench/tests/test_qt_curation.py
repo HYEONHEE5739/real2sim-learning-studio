@@ -346,7 +346,7 @@ def wait(test):
 wait(lambda:len(p.rows)==10 and not p.busy and not p.plot_busy)
 p.split();wait(lambda:not p.busy and p.dirty)
 QInputDialog.getText=lambda *a,**kw:('split',True);p.save_revision()
-train=root/'curation/source/demo/split_r001/train.json';val=train.with_name('val.json')
+train=root/'curation/source-demo/split_r001/train.json';val=train.with_name('val.json')
 wait(lambda:p.source==str(train)and not p.busy and not p.plot_busy)
 assert len(p.rows)==8 and val.is_file()
 QFileDialog.getExistingDirectory=lambda *a,**kw:str(root/'dataset')
@@ -407,7 +407,7 @@ for stage,kind in(('annotation','source'),('datagen','annotation')):
  script=root/(stage+'.yaml')
  script.write_text(yaml.safe_dump(dict(schema_version=1,stage=stage,engine='mujoco',inputs=dict(dataset=str(root/kind/'demo')),execution={},output=dict(directory=str(root/stage/'output')))))
  page.job.start=lambda *a,**k:None;page.settings.load_script(script);page.busy=False;page.buttons()
- revision=str(root/'curation'/kind/'demo/selected_r001/val.json')
+ revision=str(root/'curation'/f'{kind}-demo/selected_r001/val.json')
  def choose():
   dialog=app.activeModalWidget()
   if not isinstance(dialog,DatasetInputDialog)or dialog.open_button.isEnabled()is False or dialog.revisions.choices.findData(revision)<0:
@@ -476,7 +476,7 @@ epoch=p.reader.epoch
 set_split(0,'val');assert p.reader.epoch==epoch,'Editing a Split reopened the same Episode'
 set_split(0,'');set_split(0,'train');set_split(1,'train');set_split(2,'val')
 p.save_revision()
-first=root/'curation/source/demo1/clean_r001/train.json'
+first=root/'curation/source-demo1/clean_r001/train.json'
 validation=first.with_name('val.json')
 wait(lambda:p.source==str(first)and not p.busy and not p.plot_busy)
 assert p.original_source==str(root/'source/demo1')

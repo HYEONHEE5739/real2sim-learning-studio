@@ -8,7 +8,7 @@ import pytest
 from real2sim_builder import cli
 from real2sim_builder.candidate import exclusive, project_busy
 from real2sim_builder.evidence import import_metadata
-from real2sim_builder.files import read, relocated_export_path, sha, write
+from real2sim_builder.files import read, sha, write
 from real2sim_builder.project import Project, clone_project
 from real2sim_builder.scene import empty
 
@@ -91,8 +91,9 @@ def test_cli_locks_project_while_adding_evidence(tmp_path, monkeypatch):
 def test_clone_holds_source_lock_during_copy_without_mutating_source(tmp_path, monkeypatch):
     source = Project.create(tmp_path / 'scenes', 'Original')
     source.save_scene(empty('Original'))
-    marker = source.root / 'working/owner.json'
-    marker.unlink()
+    marker = source.root / 'working/state.json'
+    write(marker, dict(source.state, project_id='foreign'))
+    before = sha(marker)
     original_copytree = shutil.copytree
 
     def copytree(origin, target, *args, **kwargs):
@@ -108,18 +109,4 @@ def test_clone_holds_source_lock_during_copy_without_mutating_source(tmp_path, m
 
     assert cloned.scene == source.scene
     assert not project_busy(source)
-    assert not marker.exists()
-
-
-def test_relocated_export_requires_a_directory_name_for_revision(tmp_path):
-    project = Project.create(tmp_path / 'scenes', 'Revision')
-    manifest = project.root / 'manifest.json'
-    manifest.write_text('{}')
-    former = 'scratch/agent/auto_001/exports/review'
-    project_path = project.root / 'project.yaml'
-    write(project_path, {**read(project_path), 'execution_packages': [{
-        'previous_path': former, 'path': 'exports/..', 'revision': '..', 'manifest_sha256': sha(manifest),
-    }]})
-
-    with pytest.raises(ValueError, match='Relocated Scene Package'):
-        relocated_export_path(project.root / former / 'project.yaml')
+    assert sha(marker) == before and Project(source.root).read_only

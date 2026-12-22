@@ -904,7 +904,8 @@ class CurationPage(QWidget):
     def save_revision(self):
         if not self.original_source or self.busy:return
         initial=self.revision_record['name']if self.revision_record else'선별'
-        name,ok=QInputDialog.getText(self,'Revision 저장','선별 이름 · r001/r002 번호는 자동으로 붙습니다.',text=initial)
+        prompt = '같은 이름은 다음 버전으로 저장합니다. 새 이름은 r001부터 시작합니다.' if self.revision_record else '새 선별 이름을 입력하세요. 이미 저장한 이름은 사용할 수 없습니다.'
+        name,ok=QInputDialog.getText(self,'Revision 저장',prompt,text=initial)
         if not ok:return
         try:
             order=[];ranges={};splits={};exclude=[]
@@ -918,7 +919,8 @@ class CurationPage(QWidget):
             if provenance is not None and provenance['splits'] != splits:
                 provenance = None
             self.perform('save_revision',workspace=str(self.workspace),source=self.source,name=name,
-                         parent=self.source if self.revision_record else None,expected_original=self.original_identity,
+                         expected_selection=self.revision_record['identity'] if self.revision_record else None,
+                         expected_original=self.original_identity,
                          order=order,exclude=exclude,frame_ranges=ranges,splits=splits,split_provenance=provenance)
         except ValueError as error:self.state.setText(str(error))
     def split(self):

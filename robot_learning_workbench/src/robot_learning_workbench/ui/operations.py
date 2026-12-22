@@ -79,11 +79,6 @@ def prepared(path: str,modules: str) -> dict:
         from ..robot.session_devices import construct
         from ..robot.scene_render import SceneView
         devices,cameras,_=construct(plan)
-        if 'configuration' in plan.resolved_inputs:
-            from ..robot.p2_video import preview_view
-            preview_view(plan,devices['follower'].precision_mapper.metadata())
-            return {**support,'state':'runtime_ready','reason':'Sim / Real 오차 보정 · 관측 전용 · 모터 명령 없음',
-                    'plan':plan.summary(),'prepared_sha256':plan.sha256,'recipe_sha256':plan.recipe_sha256}
         SceneView(plan.resolved_inputs['scene']['path'],plan.engine,plan.resolved_inputs['engine_config']['path'],
                   devices['follower'].precision_mapper.metadata(),explicit='calibration_configuration' in plan.resolved_inputs)
         return {**support,'state':'runtime_ready','reason':'연결 후 Follower 실측 자세를 Sim에 반영합니다. Leader 추종은 Teleop 시작을 따로 누르세요.','plan':plan.summary(),'prepared_sha256':plan.sha256,'recipe_sha256':plan.recipe_sha256}
@@ -112,7 +107,7 @@ def prepared(path: str,modules: str) -> dict:
         from ..robot.live import open_inputs
         execute = plan.stage == 'real_evaluation' and plan.effective_settings['execution'].get('mode') == 'execute'
         if plan.effective_settings['execution'].get('max_frames',1)<1:raise ValueError('양수 max_frames를 지정하세요')
-        if 'calibration_profile'not in plan.resolved_inputs:raise ValueError('선택한 Precision Profile이 필요합니다')
+        if 'calibration_profile'not in plan.resolved_inputs:raise ValueError('선택한 하드웨어 캘리브레이션이 필요합니다')
         if execute and 'device_effective_calibration' not in plan.resolved_inputs:
             raise ValueError('실물 자율 구동에는 활성 관절 보정 프로필이 필요합니다.')
         if plan.stage=='real_evaluation' and plan.scene is None:
@@ -404,7 +399,7 @@ def execute(request: dict) -> dict:
             root = Path(workspace) / 'datagen'
             if any(protected_destination(path, workspace=workspace) for path in (args['destination'], root)):
                 raise ValueError('원본·자산·런타임 밖에 초안을 저장하세요.')
-            if op == 'target_datagen_draft' and 'regions' in args and not args.get('expected_plan'):
+            if op == 'target_datagen_draft' and not args.get('expected_plan'):
                 raise ValueError('저장 전에 구역별 계획을 확인하세요.')
             return save_target_drafts(scene=scene_path, preview=op == 'target_datagen_preview',
                                       output_root=root, **{k: v for k, v in args.items() if k != 'workspace'})

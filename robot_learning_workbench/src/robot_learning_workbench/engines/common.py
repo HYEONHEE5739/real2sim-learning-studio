@@ -7,10 +7,9 @@ import numpy as np
 from scene_contract.objects import present_objects
 
 from ..attempt_progress import attempt_result_summary
-from ..data.native import NativeRun, collection_settings, history, load_catalog, open_native, resume_to
-from ..data.workflow_migration import WORKFLOW_CONTRACT_VERSION
+from ..data.native import WORKFLOW_CONTRACT_VERSION, NativeRun, collection_settings, history, load_catalog, open_native, resume_to
 from ..data.publication import publish_attempt, publish_generation
-from ..recipe import _plain, target_feedback_regions, workflow_sources
+from ..recipe import _plain, target_feedback_regions
 from ..tasks.registry import TaskError
 
 
@@ -61,7 +60,6 @@ def source_execution_contract(plan, *, engine, model_sha256, urdf_sha256,
                     if binding.kind == 'placement'},
         task_code=_plain(plan.effective_settings['task_modules_sha256']),
         workflow_contract_version=WORKFLOW_CONTRACT_VERSION,
-        workflow_code=workflow_sources(plan.effective_settings['code_files']),
         rng_policy='entropy_placement_per_call_v1', recording=recording,
     )
 
@@ -263,7 +261,6 @@ def annotation_execution_contract(plan, catalog, *, engine, model_sha256, urdf_s
         task_code=_plain(plan.effective_settings['task_modules_sha256']),
         annotation_mode=plan.effective_settings['execution']['mode'],
         workflow_contract_version=WORKFLOW_CONTRACT_VERSION,
-        workflow_code=workflow_sources(plan.effective_settings['code_files']),
         recording=dict(catalog.execution['recording'], position_target_policy='saturation_inward_v1',
                        joint_targets_role='applied'),
     )

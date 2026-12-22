@@ -2,20 +2,10 @@
 from dataclasses import asdict
 from hashlib import sha256
 from pathlib import Path
-import subprocess
 import sys
 import zlib
 
 from ..data.native import atomic_json, decode_json, digest, read_json
-
-
-def _git_commit():
-    try:
-        result = subprocess.run(['git', '-C', str(Path(__file__).parent), 'rev-parse', 'HEAD'],
-                                capture_output=True, text=True, check=True, timeout=2)
-        return result.stdout.strip()
-    except (OSError, subprocess.SubprocessError):
-        return None
 
 
 def _manifest_matches_step(metadata, identity, sha):
@@ -34,87 +24,28 @@ def _training_origin(checkpoint_path, record):
         metadata = read_json(path.parents[1] / 'experiment_manifest.json')
     except (OSError, ValueError):
         return {}
-    dataset_identity = record.get('dataset_identity') or {}
-    if (not isinstance(metadata, dict) or metadata.get('stage') != 'train'
-            or not dataset_identity.get('metadata_sha256')
-            or metadata.get('dataset_id') not in (None, dataset_identity.get('dataset_id'))
-            or metadata.get('dataset_metadata_sha256') != dataset_identity['metadata_sha256']):
-        return {}
-    if _manifest_matches_step(metadata, dataset_identity, digest(record)):
+    if isinstance(metadata, dict) and _manifest_matches_step(metadata, record.get('dataset_identity') or {}, digest(record)):
         return metadata
-    if metadata.get('checkpoint_sha256') and metadata.get('checkpoint_path') == str(path):
-        return {}
-    # A legacy path or a sibling step supplies display hints only. It cannot
-    # prove this model saw the feedback recorded in another manifest.
-    hints = {key: metadata.get(key) for key in ('dataset_version', 'dataset_sha256')}
-    if metadata.get('checkpoint_path') == str(path):
-        return {**hints, 'previous_checkpoint': metadata.get('previous_checkpoint')}
-    if record.get('recipe_sha256') and record['recipe_sha256'] == metadata.get('recipe_sha256'):
-        return hints
     return {}
 
 
-def _earlier_sealed_checkpoint(checkpoint_path, record):
-    if not checkpoint_path or not record.get('recipe_sha256') or type(record.get('step')) is not int:
-        return None
-    current = Path(checkpoint_path)
-    if current.parent.name != 'checkpoints' or not current.name.isdecimal():
-        return None
-    try:
-        candidates = sorted((path for path in current.parent.iterdir()
-                             if path.name.isdecimal() and int(path.name) < record['step']),
-                            key=lambda path: int(path.name), reverse=True)
-    except OSError:
-        return None
-    for path in candidates:
-        try:
-            seal = read_json(path / 'workbench-checkpoint.json')
-        except (OSError, ValueError):
-            continue
-        if (isinstance(seal, dict) and seal.get('complete') is True and seal.get('step') == int(path.name)
-                and seal.get('recipe_sha256') == record['recipe_sha256']
-                and seal.get('dataset_identity') == record.get('dataset_identity')):
-            return str(path)
-    return None
-
-
-def _recorded_dataset(record):
-    from ..data.lerobot import _feedback_ids
-    from ..data.native import DatasetIdentity, load_catalog
-
-    if record.get('dataset_path') and record.get('dataset_identity'):
-        try:
-            dataset = load_catalog(record['dataset_path'], expected=DatasetIdentity(**record['dataset_identity']))
-            if dataset.kind == 'lerobot':
-                return read_json(dataset.root / 'meta/info.json').get('codebase_version'), _feedback_ids([dataset])
-        except (OSError, ValueError, TypeError, KeyError):
-            pass  # The original Dataset can be unavailable for a detached checkpoint.
-    return None, []
-
-
-def _checkpoint_history(record, origin, feedback=()):
+def _checkpoint_history(record, origin):
     """Union known uses without asserting completeness for a legacy model."""
     from ..data.lerobot import _feedback_ids
 
     lineage = record.get('training_lineage') or dict(
         input_checkpoint_sha256=None, feedback_history_status='unknown', feedback_evaluations=[])
     known = (origin.get('dataset_mix') or {}).get('feedback_evaluations') or []
-    if not (known or feedback):
+    if not known:
         return lineage
-    uses = [*lineage.get('feedback_evaluations', ()), *known, *feedback]
+    uses = [*lineage.get('feedback_evaluations', ()), *known]
     return dict(lineage, feedback_evaluations=_feedback_ids([], uses))
 
 
 def checkpoint_evidence(checkpoint_path, record):
     """Resolve the same verified history for training, evaluation and correction capture."""
     origin = _training_origin(checkpoint_path, record)
-    partial = (record.get('training_lineage') or {}).get('feedback_history_status') != 'recorded'
-    feedback = []
-    if partial or not origin.get('dataset_version'):
-        version, feedback = _recorded_dataset(record)
-        if version and not origin.get('dataset_version'):
-            origin = dict(origin, dataset_version=version)
-    return origin, _checkpoint_history(record, origin, feedback if partial else ())
+    return origin, _checkpoint_history(record, origin)
 
 
 def training_lineage(dataset, *, parent=None, resume=False, prepared_files=None):
@@ -159,22 +90,19 @@ def training_lineage(dataset, *, parent=None, resume=False, prepared_files=None)
 def _scene_profile(scene):
     if scene is None:
         return None
-    from ..robot.effective_profile import FILENAME
+    from scene_contract.effective_calibration import scene_correction
 
-    for item in scene.files:
-        if item.path == FILENAME:
-            path = scene.root / FILENAME
-            profile_name = None
-            try:
-                raw = path.read_bytes()
-                if sha256(raw).hexdigest() == item.sha256:
-                    record = decode_json(raw)
-                    profile_name = record.get('profile_name') if isinstance(record, dict) else None
-            except (OSError, ValueError):
-                pass  # The package verifier owns integrity. A display field is optional.
-            return {'profile_name': profile_name, 'sha256': item.sha256, 'source': 'scene',
-                    'enabled': False, 'scope': 'scene_snapshot_only'}
-    return None
+    snapshot = scene_correction(scene.files)
+    if not snapshot:
+        return None
+    name, digest = snapshot
+    try:
+        data = decode_json((scene.root / name).read_bytes())
+        label = data.get('profile_name') if isinstance(data, dict) else None
+    except (OSError, ValueError):
+        label = None
+    return {'profile_name': label, 'sha256': digest, 'source': 'scene',
+            'enabled': False, 'scope': 'scene_snapshot_only'}
 
 
 def _dataset_scene_profile(dataset, identity):
@@ -247,8 +175,6 @@ def write_experiment_manifest(plan, *, dataset=None, training_config=None, check
         dataset_mix = origin.get('dataset_mix')
         dataset_sha = origin.get('dataset_sha256')
         previous_checkpoint = origin.get('previous_checkpoint')
-        if not previous_checkpoint or not Path(previous_checkpoint).is_dir():
-            previous_checkpoint = _earlier_sealed_checkpoint(checkpoint_path, policy_record)
         if calibration is None and plan.stage == 'simulation_evaluation':
             calibration = _scene_profile(getattr(plan, 'scene', None))
     metadata_sha = dataset_identity.get('metadata_sha256')
@@ -259,7 +185,6 @@ def write_experiment_manifest(plan, *, dataset=None, training_config=None, check
     if calibration is None and dataset is not None:
         calibration = _dataset_scene_profile(dataset, scene_identity)
     manifest = dict(schema_version=1, stage=plan.stage, engine=getattr(plan, 'engine', None),
-                    git_commit=_git_commit(), code_identity=getattr(plan, 'code_identity', None),
                     recipe_sha256=getattr(plan, 'recipe_sha256', None),
                     dataset_id=dataset_identity.get('dataset_id'), dataset_version=dataset_version,
                     dataset_sha256=dataset_sha or metadata_sha, dataset_metadata_sha256=metadata_sha,
@@ -361,13 +286,10 @@ def evaluation_protocol(stage, manifest, execution, attempts):
         elif 'enabled' in profile:
             issues.add('calibration_invalid')
 
-    # Older Sim manifests put the success binding in task when language input was absent.
     if saved is not None and not isinstance(saved, dict):
         issues.add('protocol_invalid')
     else:
         for key, value in (saved or {}).items():
-            if key == 'task' and isinstance(value, dict) and value == saved.get('success'):
-                continue
             merge(key, value)
     if 'verdict_version' in execution:
         merge('verdict_version', execution['verdict_version'])
@@ -406,7 +328,6 @@ def evaluation_protocol(stage, manifest, execution, attempts):
         for key in ('placements', 'max_steps', 'seed'):
             if key in execution:
                 merge(key, execution[key])
-        # Compare the actual step budget, including the legacy ten-second default.
         if 'timeout_s' in protocol:
             merge('max_steps', evaluation_steps(protocol.pop('timeout_s')))
         if 'success' in protocol:
@@ -427,31 +348,6 @@ def evaluation_protocol(stage, manifest, execution, attempts):
             if key not in protocol:
                 issues.add(key + '_unknown')
     return protocol or None, sorted(issues)
-
-
-def _summary_outcomes(summary):
-    """Only legacy Sim runs without a Native ledger use the exported counters."""
-    counts = {}
-    for key in ('attempts', 'successes', 'failures', 'cancelled', 'unscored'):
-        value = summary.get(key)
-        if value is None and key not in ('attempts', 'successes'):
-            continue
-        if type(value) is not int or value < 0:
-            raise ValueError(f'evaluation-summary.json · invalid {key}')
-        counts[key] = value
-    attempts = counts.pop('attempts')
-    reasons = summary.get('failure_reasons')
-    if reasons is not None:
-        if not isinstance(reasons, dict) or any(type(count) is not int or count < 0 for count in reasons.values()):
-            raise ValueError('evaluation-summary.json · invalid failure_reasons')
-        if sum(reasons.values()) > counts.get('failures', attempts - sum(counts.values())):
-            raise ValueError('evaluation-summary.json · failure_reasons exceed failures')
-    # Unresolved attempts need not have a final verdict.
-    if sum(counts.values()) > attempts:
-        raise ValueError('evaluation-summary.json · outcomes exceed attempts')
-    return dict(attempts=attempts, successes=counts['successes'], failures=counts.get('failures'),
-                cancelled=counts.get('cancelled'), failure_reasons=reasons,
-                success_rate=counts['successes'] / attempts if attempts else None)
 
 
 def _measurement(value):
@@ -599,38 +495,28 @@ def read_experiment_run(path):
                 if (root / 'manual-labels.json').is_file():
                     files['manual-labels.json'] = str(root / 'manual-labels.json')
             attempts = history(root, require_final=True)
-            outcomes = evaluation_summary(execution, attempts, labels=labels, catalog=catalog)
+            outcomes = evaluation_summary(execution, attempts, labels=labels)
             try:
-                sources, partial = evaluation_sources(catalog, record=record)
-                ancestors = sources[1:]
-                if partial:
-                    warnings.append('구형 재개 기록 · 직전 부모까지만 남은 구간이 있어 이전 시도 승계 범위를 모두 확인할 수 없습니다.')
+                ancestors = evaluation_sources(catalog, record=record)[1:]
             except DataError as error:
                 lineage_invalid = True
                 warnings.append(str(error))
-            ledger = 'verified' if record.get('attempt_ledger_version') == 1 else 'legacy_unsealed'
-            if ledger == 'legacy_unsealed':
-                warnings.append('구형 평가 원장 · 게시 기록은 확인했으나 종료 시점의 원장 지문은 없습니다.')
-    elif any((root / name).exists() for name in ('segments', '.writer.lock', 'provenance.json.gz')):
+            ledger = 'verified'
+    elif any((root / name).exists() for name in ('segments', '.writer.lock', 'collection.sqlite3')):
         raise FileNotFoundError(f'Native 실행 메타데이터 누락 · {root / "run.json"}')
-    # A cached summary cannot override a ledger or resurrect a broken Native run.
-    rollouts = read('evaluation-summary.json') if outcomes is None else {}
-    if 'expert_round' in rollouts:
-        raise ValueError('전문가 교정 수집은 독립 정책 평가에서 제외됩니다.')
     stage = manifest.get('stage') or execution.get('stage')
-    if not execution and not rollouts and stage in (None, 'real_evaluation') and (root/'hardware-report.json').is_file():
+    if not execution and stage in (None, 'real_evaluation') and (root/'hardware-report.json').is_file():
         hardware = read('hardware-report.json')
         if hardware.get('strategy') == 'base':
             stage = 'real_evaluation'
             execution = {k: hardware[k] for k in ('mode', 'strategy', 'duration_s') if k in hardware}
             execution['engine'] = 'real'
             warnings.append('Base · 회차 채점 없음')
-    stage = stage or ('simulation_evaluation' if rollouts else 'offline_validation' if validation else 'train' if training else None)
+    if not execution and (stage in EVALUATION_STAGES or (root/'evaluation-summary.json').is_file()):
+        raise ValueError('평가 원장이 없어 성공률을 계산할 수 없습니다.')
+    stage = stage or ('offline_validation' if validation else 'train' if training else None)
     if stage is None or (manifest.get('stage') and execution.get('stage') and stage != execution['stage']):
         raise ValueError(f'No consistent saved experiment evidence in {root}')
-    if rollouts.get('latest') is not None:
-        # Legacy runs may retain the last attempt's diagnostics only in the summary.
-        attempts = [{'diagnostics': rollouts['latest']}]
     protocol, issues = evaluation_protocol(stage, manifest, execution, attempts)
     if lineage_invalid:
         issues.append('evaluation_lineage_invalid')
@@ -659,11 +545,6 @@ def read_experiment_run(path):
         warnings.append('평가 기록과 매니페스트의 모델 또는 학습 데이터가 달라 학습 이력을 연결하지 않았습니다.')
     if scene is not None and not isinstance(scene, dict):
         raise ValueError(f'Invalid scene identity in {root}')
-    if outcomes is None and rollouts:
-        if stage != 'simulation_evaluation':
-            raise ValueError(f'Unexpected simulation summary for {stage}')
-        outcomes = _summary_outcomes(rollouts)
-        ledger = 'summary_only'
     if outcomes is not None:
         if any(not isinstance(name, str) or not name.strip() for name in outcomes.get('failure_reasons') or {}):
             raise ValueError('Invalid failure_reasons in evaluation')
@@ -671,10 +552,6 @@ def read_experiment_run(path):
                                    else 'manually_scored_completed_execute_episodes')
         if stage == 'real_evaluation':
             outcomes['success_rate'] = outcomes['manual']['success_rate']
-        elif not execution and rollouts.get('denominator') not in (
-            None, 'all recorded attempts, including rejection/errors/cancellation'
-        ):
-            outcomes['denominator'] = rollouts['denominator']
     checkpoint = manifest.get('checkpoint_path') or (outcomes or {}).get('policy_checkpoint')
     sealed_checkpoints = []
     if stage == 'train':

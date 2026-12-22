@@ -431,7 +431,7 @@ page.close()
     assert len(read(index)['capture_sessions']) == 3
     candidate_dir = project.root / 'exports/deleted'
     write(project.root/'project.yaml', {**project.info, 'execution_packages': [{'path': 'exports/deleted'}]})
-    candidate_dir.mkdir()
+    candidate_dir.mkdir(parents=True)
     rmtree(candidate_dir)
     root = project.root / 'input/captures/new_capture'
     root.parent.mkdir()
@@ -481,13 +481,28 @@ for size in [(1650,920),(1920,1080),(1280,720)]:
    image=QPixmap(str(source/(camera+'.png')))if replay else frame
    view.setPixmap(image)
    p.previews[camera].set_camera_status(camera.upper()+' · 저장 영상 재생'if replay else camera.upper()+' · 합성 UI 시험')
-  controls=([p.connect_button,p.capture_button,p.finish_button]if name=='capture'else[p.connect_button,p.capture_button,p.stop_button])
+  controls=([p.connect_button,p.capture_button,p.finish_button]if name=='capture'else[p.connect_button,p.record,p.stop_button])
   p.client.timer.stop();p.client.stage='capture_session'if name=='capture'else'paired_session';p.client.running=True;p.client.send=lambda *a,**k:None
   p.update_progress({'session_state':'OBSERVING','teleop_active':False,'teleoperation_available':True,'capture_request_allowed':True,'device_source':'memory'})
   p.state.setText('저장 영상 재생 · 합성 기록 행 / 실물 연결 없음'if replay else'Qt geometry test')
+  if name=='real_sim':
+   assert not hasattr(p,'snapshot_table')
+   p.selected_correction={'calibration_set':dict(set_id='layout',revision='r002')}
+   for phase in ['recording','saving','completed']:
+    p.update_progress(dict(session_state='TELEOP_ACTIVE',teleop_active=True,p2=dict(
+        count=1200,dropped=1,seconds=90.8,status=phase,folder=str(root/'p2_demo'))))
+    settle()
+    check((w.width(),w.height())==size,(name,size,phase,'window forced larger'))
+    check(all(fully_visible(b)for b in controls),(name,size,phase,'action clipped'))
+    check(all(fully_visible(v) and v.height()>=90 for v in p.previews.values()),(name,size,phase,'camera clipped'))
+    check(p.record.isEnabled()==(phase!='saving'),(name,size,phase,'record action'))
+    records.append(dict(page=name,requested_window=list(size),phase=phase,
+                        camera_heights=[v.height() for v in p.previews.values()]))
+   p.client.running=False
+   continue
   for count in [0,20,100]:
    p.snapshot_table.reset()
-   for row in range(count):p.snapshot_table.append({'id':'ui_'+str(row),'path':str(root/('synthetic_'+str(row))),'unix_ns':1_700_000_000_000_000_000+row*1_000_000_000,'q_measured':[0.]*6,'images':{},'paired':name=='real_sim'})
+   for row in range(count):p.snapshot_table.append({'id':'ui_'+str(row),'path':str(root/('synthetic_'+str(row))),'unix_ns':1_700_000_000_000_000_000+row*1_000_000_000,'q_measured':[0.]*6,'images':{},'paired':False})
    assert not p.history_toggle.isCheckable(),'History must open a popup instead of expanding the main page'
    dialog=p.session_layout.history_dialog;dialog.close();settle()
    check(not p.snapshot_table.isVisible(),(name,size,count,'history popup must start closed'))
@@ -504,7 +519,7 @@ for size in [(1650,920),(1920,1080),(1280,720)]:
     check(all(fully_visible(v)for v in p.previews.values()),(name,size,count,opened,'camera clipped'))
     check(all(v.height()>=90 for v in p.previews.values()),(name,size,count,opened,'camera too short'))
     if size[1]>=920:
-     check(fully_visible(p.project_combo if name=='capture'else p.scene_combo),(name,size,count,opened,'selector unnecessarily scrolled out'))
+     check(fully_visible(p.project_combo),(name,size,count,opened,'selector unnecessarily scrolled out'))
    if hasattr(p,'session_layout'):
     layout=p.session_layout
     check(isinstance(layout.page_scroll,QScrollArea),(name,'page fallback missing'))
@@ -556,7 +571,7 @@ for page in window.sessions.values():page.stop_timers()
 window.resize(1280,720)
 window.show()
 reason='Side 안정 시간 구간 미충족 · Wrist 흐림 또는 무늬 부족'
-for index,name in ((0,'capture'),(1,'real_sim')):
+for index,name in ((0,'capture'),):
     window.tabs.setCurrentIndex(index)
     page=window.sessions[name]
     table=page.snapshot_table
@@ -574,10 +589,9 @@ for index,name in ((0,'capture'),(1,'real_sim')):
     assert min(heights)>=55 and max(heights)<=70, (name,heights)
     assert table.rowAt(table.viewport().height()-1)>=5
     assert table.item(0,table.q_column+1).toolTip()==reason
-    if name=='real_sim':
-        table.append(dict(id='1', paired=True, stability=dict(stable=False,
-            joint_span_deg={'gripper':1.32}, failed_joints=['gripper'], thresholds={'span_deg':1.})))
-        assert '1.32° > 1.00°' in table.item(1,table.q_column+1).toolTip()
+    table.append(dict(id='1', stability=dict(stable=False,
+        joint_span_deg={'gripper':1.32}, failed_joints=['gripper'], thresholds={'span_deg':1.})))
+    assert '1.32° > 1.00°' in table.item(1,table.q_column+1).toolTip()
     # Thumbnails now use scaled decoration pixmaps. The selected record retains its full original.
     for row,width in ((1,1920),(2,640)):
         icon=table.item(row,2).data(Qt.ItemDataRole.DecorationRole)
@@ -598,9 +612,9 @@ from robot_learning_workbench.ui.app import Window
 from robot_learning_workbench.ui.jobs import BackendJob
 app=QApplication([]);root=Path(sys.argv[1]);BackendJob.start=lambda *a,**k:None
 w=Window('/no/worker',root/'modules',root/'workspace');w.resize(1280,720);w.show();app.processEvents()
-for index,name in [(0,'capture'),(1,'real_sim')]:
+for index,name in [(0,'capture')]:
  w.tabs.setCurrentIndex(index);app.processEvents();p=w.sessions[name];p.client.timer.stop();layout=p.session_layout
- sent=[];p.client.stage='capture_session'if name=='capture'else'paired_session';p.client.send=lambda kind,payload=None,**kw:sent.append(kind);p.client.running=True
+ sent=[];p.client.stage='capture_session';p.client.send=lambda kind,payload=None,**kw:sent.append(kind);p.client.running=True
  p.update_progress({'session_state':'OBSERVING','teleop_active':False,'teleoperation_available':True,'capture_request_allowed':True,'teleop_offer':dict(action='follow',request_id='first')})
  for i in range(20):p.snapshot_table.append({'id':str(i),'path':str(root/str(i)),'q_measured':[0.]*6})
  p.history_toggle.click();app.processEvents();p.snapshot_table.selectRow(5)
@@ -640,14 +654,8 @@ for index,name in [(0,'capture'),(1,'real_sim')]:
  bar.setValue(bar.maximum());app.processEvents()
  assert p.operation_message.visibleRegion().boundingRect().bottom()>=p.operation_message.height()-2
  assert p.capture_button.visibleRegion().boundingRect().height()==p.capture_button.height()
- if name=='real_sim':
-  p.run_folder.setText('Saved capture folder / long guidance '*30);p.run_folder.show();app.processEvents()
-  inner=layout.history_dialog.findChild(QScrollArea).verticalScrollBar();inner.setValue(inner.maximum());app.processEvents()
-  assert table.visibleRegion().boundingRect().height()>0
-  p.client.cancel=lambda:sent.append('cancel');p.stop_button.click();assert sent==['cancel']
- else:
-  p.client.finish=lambda:sent.append('session_finish');p.finish_button.click();assert sent==['session_finish']
-  p.finishing=False
+ p.client.finish=lambda:sent.append('session_finish');p.finish_button.click();assert sent==['session_finish']
+ p.finishing=False
  p.client.running=False
  p.operation_message.hide();bar.setValue(0);popup.close()
 w.close();app.processEvents()
@@ -689,7 +697,7 @@ assert not popup.isVisible()and not p.session_layout.history_dialog.isVisible()
 
 # Capture queue ui
 
-def test_both_pages_accept_another_click_and_update_the_same_capture_row(tmp_path):
+def test_scene_prepare_accepts_another_click_and_updates_the_same_capture_row(tmp_path):
     qt(r'''
 from pathlib import Path
 import sys
@@ -699,9 +707,9 @@ from robot_learning_workbench.ui.jobs import BackendJob
 app=QApplication([]);root=Path(sys.argv[1]);BackendJob.start=lambda *a,**k:None
 w=Window('/no/worker',root/'modules',root/'workspace');w.show()
 for p in w.sessions.values():p.stop_timers()
-for index,name in[(0,'capture'),(1,'real_sim')]:
+for index,name in[(0,'capture')]:
  w.tabs.setCurrentIndex(index);app.processEvents();p=w.sessions[name];p.client.running=True;p.client.cancel_requested=False
- p.client.stage='capture_session'if name=='capture'else'paired_session';sent=[];p.client.send=lambda kind,payload=None:sent.append(kind)
+ p.client.stage='capture_session';sent=[];p.client.send=lambda kind,payload=None:sent.append(kind)
  p.update_progress(dict(session_state='TELEOP_ACTIVE',teleop_active=True,teleoperation_available=True,
   capture_pending=True,capture_queue_size=1,capture_queue_capacity=4,capture_request_allowed=True,capture_phase='registering'))
  assert p.capture_button.isEnabled()and '중'in p.capture_hint.text()and '추가 촬영 가능'in p.capture_hint.text()
@@ -1218,7 +1226,7 @@ page.close()
 ''',tmp_path)
 
 
-def test_capture_two_click_move_wait_follow_and_stop(tmp_path):
+def test_capture_single_start_auto_follow_and_stop(tmp_path):
     qt(SCRIPT+r'''
 p.connect_button.click()
 b=p.connect_button
@@ -1227,8 +1235,8 @@ def status(state, action=None, token=None):
    capture_request_allowed=state!='ALIGNING',teleop_offer=dict(action=action,request_id=token) if action else None))
  settle()
 status('OBSERVING','move','slow')
-assert not sent and b.text()=='Leader 위치로 천천히 이동'
-assert '관절 차이가 커서 Follower가 Leader 위치로 천천히 이동합니다' in p.capture_hint.text()
+assert not sent and b.text()=='Teleop 시작'
+assert 'Follower가 Leader 자세로 천천히 이동한 뒤 자동으로 추종합니다' in p.capture_hint.text()
 b.click();b.click()
 assert sent==['teleop_start']
 status('ALIGNING')
@@ -1236,26 +1244,20 @@ assert b.text()=='이동 중 · 정지' and not p.capture_button.isEnabled()
 b.click()
 assert sent[-1]=='teleop_stop'
 status('OBSERVING','move','again')
-b.click()
-status('ALIGNING')
-status('ALIGNING','follow','ready')
-assert b.text()=='이동 완료 · Teleop 시작' and not p.capture_button.isEnabled()
-assert sent==['teleop_start','teleop_stop','teleop_start']
 from PyQt6.QtCore import Qt
 from PyQt6.QtTest import QTest
 QTest.mousePress(b,Qt.MouseButton.LeftButton)
-status('ALIGNING','move','changed')
+status('OBSERVING','move','rotated')
 QTest.mouseRelease(b,Qt.MouseButton.LeftButton)
-assert b.text()=='Leader 위치로 천천히 이동' and len(sent)==3
-QTest.mousePress(b,Qt.MouseButton.LeftButton)
-status('ALIGNING','move','rotated')
-QTest.mouseRelease(b,Qt.MouseButton.LeftButton)
-assert not b.isDown() and len(sent)==3, 'unchanged label cannot approve a replacement token'
-status('ALIGNING','follow','new')
-b.click();b.click()
+assert not b.isDown() and len(sent)==2, 'unchanged label cannot approve a replacement token'
+b.click()
+status('ALIGNING')
+status('ALIGNING','follow','ready')
+assert b.text()=='이동 중 · 정지' and not p.capture_button.isEnabled()
 status('TELEOP_ACTIVE')
 assert b.text()=='Teleop 활성' and p.capture_button.isEnabled()
-assert sent[-1]=='teleop_start' and len(sent)==4
+assert sent==['teleop_start','teleop_stop','teleop_start']
+assert not b.isEnabled() and p.finish_button.isEnabled()
 p.client.running=False
 w.close()
 ''',tmp_path)

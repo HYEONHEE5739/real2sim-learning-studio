@@ -48,7 +48,7 @@ class DatasetInputDialog(QDialog):
         self.path=path;self.status.setText(path);self.open_button.setEnabled(bool(path))
 
     def browse(self,revision,kind):
-        if revision:path,_=QFileDialog.getOpenFileName(self,'Revision 파일',str(self.workspace/'curation'/kind),'JSON (*.json)')
+        if revision:path,_=QFileDialog.getOpenFileName(self,'Revision 파일',str(self.workspace/'curation'),'JSON (*.json)')
         else:path=QFileDialog.getExistingDirectory(self,'Dataset 폴더',str(self.workspace/kind))
         if path:self.load(path)
 

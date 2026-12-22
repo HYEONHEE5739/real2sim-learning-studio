@@ -65,23 +65,24 @@ def test_data_and_task_helpers_do_not_depend_on_runner_or_ui():
                 violations.append((name,node.lineno,node.module))
     assert not violations,violations
 
-def test_moved_orchestration_keeps_append_provenance_and_strict_core(tmp_path):
+def test_append_retains_provenance_and_checks_the_recording_contract(tmp_path):
     import pytest
     from test_native_dataset import dataset_append_execution as execution
     from test_native_dataset import add
     from robot_learning_workbench.data.native import NativeRun,load_catalog,read_json,DataError
-    old={**execution(),'workflow_code':{'source.py':'before','robot/control.py':'safe','state.py':'state','devices.py':'device','mimic.py':'ik'}}
+    old = dict(execution(), workflow_contract_version='native-collection/1')
     path=tmp_path/'source'
     with NativeRun(path,old) as owner:add(owner)
     ep=load_catalog(path).episodes[0];header=ep.file.parent/'segment.json.gz'
     original_header=header.read_bytes();original_file=ep.file.read_bytes()
-    new={**old,'workflow_code':{**old['workflow_code'],'source.py':'after','commands.py':'moved','recording.py':'moved','publication.py':'moved','configuration.py':'moved'}}
+    new = dict(old, episodes=3)
     with NativeRun(path,new,append=True) as owner:add(owner)
     assert header.read_bytes()==original_header and ep.file.read_bytes()==original_file
-    assert read_json(path/'run.json')['execution_history'][0]['workflow_code']==old['workflow_code']
-    for name in ('robot/control.py','state.py','devices.py','mimic.py'):
-        changed={**new,'workflow_code':{**new['workflow_code'],name:'changed'}}
-        with pytest.raises(DataError):NativeRun(path,changed,append=True)
+    assert read_json(path/'run.json')['execution']==new
+    for change in ({'workflow_contract_version': 'different'}, {'model_sha256': 'other'},
+                   {'recording': {}}, {'calibration': {'offset': 1}}):
+        with pytest.raises(DataError):
+            NativeRun(path, {**new, **change}, append=True)
 
 
 # Native only execution
@@ -141,34 +142,22 @@ assert not any(n.startswith('real2sim_builder') for n in sys.modules)
     result=subprocess.run([sys.executable,'-B','-c',code,str(tmp_path)],capture_output=True,text=True)
     assert result.returncode==0,result.stdout+result.stderr
 
-def test_legacy_export_paths_still_check_relocated_identity(tmp_path):
+def test_recipe_always_uses_the_specified_path(tmp_path):
     from types import SimpleNamespace
-
-    from real2sim_builder.files import sha, write
     from robot_learning_workbench.recipe import _resolve
 
-    current = tmp_path / 'exports/published'
-    current.mkdir(parents=True)
-    manifest = current / 'manifest.json'
-    manifest.write_text('{}')
-    former = 'scratch/agent/auto_001/exports/review'
-    write(tmp_path / 'project.yaml', {'execution_packages': [{
-        'previous_path': former, 'path': 'exports/published', 'revision': 'published',
-        'manifest_sha256': sha(manifest),
-    }]})
-    doc = SimpleNamespace(base_dir=tmp_path)
-    assert _resolve(doc, former + '/scene.json') == current / 'scene.json'
-    manifest.write_text('{"changed": true}')
-    with pytest.raises(ValueError, match='identity changed'):
-        _resolve(doc, former + '/scene.json')
+    path = 'scratch/agent/sample/exports/review/scene.json'
+    (tmp_path/'project.yaml').write_text('broken: [')
+    assert _resolve(SimpleNamespace(base_dir=tmp_path), path) == tmp_path/path
+
 
 def test_device_profile_sdk_calibration_bytes_are_pinned(tmp_path):
     import json,yaml
     from robot_learning_workbench.recipe import read_recipe,prepare_recipe,verify_prepared_inputs
-    from test_learning_policy import MODEL
+    from checkpoint_fixture import official_checkpoint
     cal=tmp_path/'motors.json';cal.write_text('{}')
     device=tmp_path/'device.json';device.write_text(json.dumps({'role':'follower','sdk':{'port':'/dev/not-opened','id':'offline'},'calibration_path':str(cal)}))
-    recipe=tmp_path/'real.yaml';recipe.write_text(yaml.safe_dump(dict(schema_version=1,stage='real_evaluation',inputs={'device_profile':str(device),'policy':str(MODEL)},execution={'mode':'offline','episodes':1},output={'directory':str(tmp_path/'out')})))
+    recipe=tmp_path/'real.yaml';recipe.write_text(yaml.safe_dump(dict(schema_version=1,stage='real_evaluation',inputs={'device_profile':str(device),'policy':str(official_checkpoint())},execution={'mode':'offline','episodes':1},output={'directory':str(tmp_path/'out')})))
     prepared=prepare_recipe(read_recipe(recipe));assert prepared.resolved_inputs['motor_calibration']['path']==str(cal)
     cal.write_text('{"changed":true}')
     with pytest.raises(ValueError,match='changed'):verify_prepared_inputs(prepared)

@@ -50,12 +50,16 @@ def discover_datasets(workspace):
     return sorted(rows,key=lambda r:(not(r['readable']and r['episodes']),-r['modified_ns'],r['path']))
 
 
-def save_curation(path,source,*,exclude=(),order=None,frame_ranges=None,splits=None,split_provenance=None,revision=None,flatten=False):
+def save_curation(path, source, **selection):
+    path = Path(path).absolute()
+    if os.path.lexists(path):
+        from ..recipe import output_conflict
+        raise DataError('OUTPUT_EXISTS', 'output', output_conflict(path))
+    return _publish_curation(path, _curation_document(path, _catalog(source), **selection))
+
+
+def _curation_document(path,source,*,exclude=(),order=None,frame_ranges=None,splits=None,split_provenance=None,revision=None,flatten=False):
     # Validate against the active Dataset before optionally flattening its storage reference.
-    source=_catalog(source)
-    path=Path(path).resolve()
-    if path.exists():raise DataError('OUTPUT_EXISTS',str(path),'new Curation revision required')
-    # Source identity is rechecked before persisting references; no array SHA pass.
     by_id={e.selection_id or e.episode_id:e for e in source.episodes}
     excluded=set(exclude)
     if not excluded<=by_id.keys():raise DataError('CURATION_INVALID','exclude','not present in this revision')
@@ -102,7 +106,12 @@ def save_curation(path,source,*,exclude=(),order=None,frame_ranges=None,splits=N
                 **split_provenance, 'selection_identity': asdict(original.identity),
                 'allocation_input_identity': asdict(source.identity),
             }
-    path.parent.mkdir(parents=True,exist_ok=True);atomic_json(path,document,exclusive=True)
+    return document
+
+
+def _publish_curation(path, document):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    atomic_json(path, document, exclusive=True)
     return load_curation(path)
 
 
@@ -178,7 +187,7 @@ def export_native(source,output,*,split=None,segment_episodes=10):
     from .native import NativeRun,open_native,load_catalog
     source=_catalog(source)
     episodes=select_split(source,split)
-    output=Path(output).resolve()
+    output=Path(output).absolute()
     if not episodes or type(segment_episodes) is not int or segment_episodes<1:raise DataError('CURATION_INVALID','export','nonempty selection and positive segment size required')
     if any(e.format!='isaac_hdf5' or e.start or e.stop not in (None,e.num_frames) for e in episodes):raise DataError('REPLAY_INITIAL_UNAVAILABLE','selection','full official HDF5 Episodes required; trimmed ranges use explicit LeRobot materialization')
     if any(output.is_relative_to(e.source_root) or e.source_root.is_relative_to(output) for e in episodes):raise DataError('OUTPUT_CONFLICT','output','separate export space required')
@@ -239,7 +248,7 @@ def inspect_dataset(source,*,split=None):
             category=metadata.get('category') or metadata.get('status'),failure_reason=metadata.get('failure_reason'),
             success_source=metadata.get('success_source'),
             source_identity=asdict(base.identity),source_lineage=metadata.get('source_lineage'),
-            historical_source_partition=metadata.get('source_partition',metadata.get('legacy_attributes',{}).get('source_partition',base.execution.get('partition'))),
+            historical_source_partition=metadata.get('source_partition',base.execution.get('partition')),
             split=next((name for name,ids in (catalog.splits or {}).items() if (ep.selection_id or ep.episode_id) in ids),None),
             cameras=list(ep.media),format=ep.format))
     # A cancelled/failed run can legitimately contain no completed Episodes.
@@ -259,13 +268,11 @@ def inspect_dataset(source,*,split=None):
     if base.execution.get('stage') in EVALUATION_STAGES:
         labels = None
         if base.execution['stage'] == 'real_evaluation' and base.kind == 'native':
-            from .real_evaluation import attempts_with_policy_counts, manual_score_eligible, read_manual_labels
+            from .real_evaluation import manual_score_eligible, read_manual_labels
 
             sidecar = read_manual_labels(base)
             labels = sidecar['episodes']
             result['manual_label_version'] = sidecar['version']
-            attempts = attempts_with_policy_counts(base, attempts)
-            result['source_attempts'] = attempts
             eligible = {row['episode_id'] for row in attempts if manual_score_eligible(base.execution, row)}
             for row in rows:
                 label = labels.get(row['episode_id'])
@@ -281,7 +288,7 @@ def inspect_dataset(source,*,split=None):
     return result
 
 
-def evaluation_summary(execution, attempts, *, labels=None, catalog=None):
+def evaluation_summary(execution, attempts, *, labels=None):
     from collections import Counter
     counts = Counter(row['status'] for row in attempts)
     details = [row.get('diagnostics', {}) for row in attempts]
@@ -316,10 +323,8 @@ def evaluation_summary(execution, attempts, *, labels=None, catalog=None):
                                         for row, detail in zip(attempts, details)
                                         if row.get('episode_id') and row['status'] in ('success', 'failure')))
     if stage == 'real_evaluation':
-        from .real_evaluation import attempts_with_policy_counts, manual_score_eligible
+        from .real_evaluation import manual_score_eligible
 
-        if catalog is not None:
-            attempts = attempts_with_policy_counts(catalog, attempts)
         eligible = [row for row in attempts if manual_score_eligible(execution, row)]
         outcomes = Counter((labels or {}).get(row.get('episode_id'), {}).get('outcome') for row in eligible)
         unscored = outcomes.pop(None, 0)

@@ -2,7 +2,7 @@
 from dataclasses import asdict
 from pathlib import Path
 import numpy as np
-from .io_primitives import DataError, atomic_json, read_json
+from .io_primitives import DataError, atomic_json
 from .native import DatasetIdentity, NativeRun, load_catalog
 
 
@@ -110,11 +110,5 @@ def publish_attempt(owner,segment,claim,ep,media,report,events):
 
 
 def publication_pending(root):
-    root=Path(root)
-    if root.name.endswith('.staging'):return True
-    marker=root/'workbench-publication.json'
-    if not marker.is_file():return False  # External/legacy official Datasets.
-    state=read_json(marker)
-    if state.get('schema_version')!=1 or state.get('state')not in('staging','complete'):
-        raise DataError('DATA_INVALID','publication','Unsupported Dataset publication state')
-    return state['state']!='complete'
+    root = Path(root)
+    return root.name.endswith('.staging') or (root/'workbench-publication.json').exists()

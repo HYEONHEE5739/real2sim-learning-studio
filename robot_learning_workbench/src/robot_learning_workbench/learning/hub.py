@@ -51,7 +51,7 @@ def download(resolved: dict) -> str:
 def upload_files(files, repo_type):
     """Shared with the final approval dialog. Local provenance is never a Hub file."""
     if repo_type == 'model':
-        return sorted(files)
+        return sorted(name for name in files if name != 'execution.log')
     return sorted(name for name in files if name in {'meta/info.json', 'meta/stats.json', 'meta/tasks.parquet'}
                   or name.startswith(('data/', 'meta/episodes/')) and name.endswith('.parquet')
                   or name.startswith('videos/') and name.endswith('.mp4'))

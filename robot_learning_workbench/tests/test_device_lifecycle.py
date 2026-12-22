@@ -377,11 +377,12 @@ class SDK:
     def send_action(self,packet):
         pytest.fail('SDK send_action would renormalize the verified integer packet')
 
-def robot_lifecycle_make(tmp_path,role='follower',*,port=None):
-    saved,mapper=bound(role);trace=[];sdk=SDK(mapper.profile,trace)
+def robot_lifecycle_make(tmp_path,role='follower',*,port=None,profile=None):
+    saved = profile if profile is not None else bound(role)[1].profile
+    trace = []
     path=tmp_path/(saved['identity']['id'] if role=='leader' else role+'.json');path.write_text('{}')
     # Distinct, controlled file identity; profile fit evidence remains untouched.
-    profile=copy.deepcopy(mapper.profile);identity=copy.deepcopy(profile['identity']);identity['calibration_sha256']=hashlib.sha256(path.read_bytes()).hexdigest()
+    profile=copy.deepcopy(saved);identity=copy.deepcopy(profile['identity']);identity['calibration_sha256']=hashlib.sha256(path.read_bytes()).hexdigest()
     identity['port']=str(port or tmp_path/('memory-'+role));profile['identity']=identity
     for e in profile['joints'].values():
         e['motor']['calibration_hash']=identity['calibration_sha256']

@@ -173,7 +173,7 @@ def _export(review, package, folder, limit):
                           dynamic_tf_sha256=transform_digest(transforms))
             stream.write(json.dumps({'index': index, 'tf': transforms}, allow_nan=False)+'\n')
 
-    profile = next((file for file in package.files if file.path == 'effective_calibration.json'), None)
+    profile = next((file for file in package.files if file.path == 'real_sim_calibration.json'), None)
     profile_meta = None
     if correction is not None and correction.get('enabled') is True:
         profile_meta = {'name': correction.get('profile_name'), 'sha256': correction.get('sha256')}

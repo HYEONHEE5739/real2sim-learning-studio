@@ -44,7 +44,7 @@ def test_calibration_selection_survives_scene_prepare_export_and_registration(tm
     config = project.workspace/'devices'/'last-leader'/'capture.yaml'
     write(config, {'inputs':{'robot_model':os.path.relpath(project.root/'arm.urdf', config.parent)}})
     write(config.parent/FILENAME, {'stale':True})
-    master = project.workspace/'calibration'/'test'/'r002'/'calibration.json'
+    master = project.workspace/'calibration'/'test'/'r002'/calibration_set.HARDWARE_FILENAME
     selected = dict(args['calibration_ref'], path=str(master), effective=args['effective'],
                     roles={'follower':{'profile':args['mapping']['profile']}})
     if approved:
@@ -63,8 +63,14 @@ def test_calibration_selection_survives_scene_prepare_export_and_registration(tm
     scene = project.scene
     scene['robot_model']['mapping'] = args['mapping']
     scene['reconstruction_state'] = {'device_joint_calibration':{'stale':True}}
-    assert bind_device_joint_calibration(project, scene) is None
-    assert scene['reconstruction_state'].get('device_joint_calibration') == args['effective']
+    if approved:
+        with pytest.raises(ValueError, match='영상 보정이 없는'):
+            bind_device_joint_calibration(project, scene)
+        # Only an explicit calibration revision can carry an approved profile.
+        scene['reconstruction_state'] = read(dest/'authored_scene.json')['reconstruction_state']
+    else:
+        bind_device_joint_calibration(project, scene)
+        assert 'device_joint_calibration' not in scene['reconstruction_state']
     project.save_scene(scene)
     write(project.root/'working/validation/report.json', {'passed':False,'input_signature':project.signature()})
     normal = project.root/'exports'/'prepared'
@@ -517,3 +523,97 @@ def test_whole_body_guard_rejects_tradeoffs():
     assert not silhouette_improves(baseline,dict(better,iou=.59))
     for key in ('mean_px','max_px'):
         assert not silhouette_improves(baseline,dict(better,side={**better['side'],key:baseline['side'][key]+1}))
+
+
+def _recording_rows():
+    rgb = np.zeros((8,8,3),np.uint8)
+    return [dict(id=str(i), group='table', q=[[i*.03]*6]*2, side=rgb, wrist=rgb, holdout=i>=6)
+            for i in range(9)]
+
+
+def test_recorded_scene_keeps_validation_separate(tmp_path, monkeypatch):
+    from real2sim_builder.calibration import markerless as model
+
+    rows = _recording_rows()
+    assert model.fit_recorded_scene({}, tmp_path, tmp_path/'out', rows[1:])[1]['status'] == 'NEEDS_POSES'
+    # Changing the gripper alone cannot provide another verification pose.
+    rows[-1]['q'] = [[.03]*5+[.9]]*2
+    candidate, check = model.fit_recorded_scene({}, tmp_path, tmp_path/'out', rows)
+    assert candidate is None and check['status'] == 'NEEDS_POSES' and check['holdout_count'] == 2
+    rows[-1]['wrist'] = None
+    assert model.fit_recorded_scene({}, tmp_path, tmp_path/'out', rows)[1]['pairs'] == 8
+
+    def no_gain(scene, root, folder, pairs, *, automatic_diagnostics, recorded_split, offset_seed):
+        assert automatic_diagnostics and recorded_split == (list(range(6)), [6,7,8])
+        np.testing.assert_allclose(offset_seed, [.01]*5)
+        before = dict(side=dict(mean_px=1.), wrist=dict(mean_px=1.))
+        return model.EffectiveJointCalibration(review_ready=True), dict(
+            train=list(range(6)), holdout=[6,7,8], before=before, after={**before, 'side':dict(mean_px=.7)},
+            observability=dict(effective_rank=5), camera_observability=None, signals={}, overlays=None, stages=[])
+
+    monkeypatch.setattr(model, 'fit_markerless', no_gain)
+    proposal = dict(fit=list(range(6)), seed=[.01]*5)
+    for invalid in (dict(proposal, fit=[0,1,2,3,4,7]), dict(proposal, seed=[.2]*5)):
+        with pytest.raises(ValueError):
+            model.fit_recorded_scene({}, tmp_path, tmp_path/'out', _recording_rows(), assistance=invalid)
+    candidate, report = model.fit_recorded_scene({}, tmp_path, tmp_path/'out', _recording_rows(), assistance=proposal)
+    assert candidate is None and report['status'] == 'NO_VALIDATED_GAIN' and 'wrist' in report['reason']
+    report['after']['wrist'] = dict(mean_px=.8)
+    passed = model.EffectiveJointCalibration(review_ready=True)
+    assert not model.recording_issue(passed, report)
+    assert model.recording_issue(passed, dict(report, holdout=[5,6,7]))
+
+
+def test_recorded_scene_bakes_optics_once_and_preserves_source(tmp_path, monkeypatch):
+    import copy
+    from scene_contract import effective_calibration as effective
+    from real2sim_builder.calibration import markerless as model
+
+    scene = _rig(tmp_path)
+    scene['robot_model']['mapping']['profile'] = {'identity': {'id': 'fixture'}}
+    scene['cameras'][0]['pose']['provenance'] = 'estimated'
+    original = copy.deepcopy(scene)
+    fit = model.EffectiveJointCalibration(review_ready=True, offset_rad=(.02,-.01,.01,.005,-.01),
+        side_delta=(.004,0.,0.,0.,.01,0.), mount_translation_m=(.001,.002,0.),
+        mount_rotation_rad=(.01,0.,0.), scene_binding_sha256='b'*64)
+    before = dict(side=dict(mean_px=1.), wrist=dict(mean_px=1.))
+    after = dict(side=dict(mean_px=.5), wrist=dict(mean_px=.4))
+    report = dict(train=list(range(6)), holdout=[6,7,8], before=before, after=after,
+                  gravity_identity='c'*64, kinematics_identity='d'*64, observability=dict(effective_rank=5),
+                  camera_observability=dict(effective_rank=12), signals={}, overlays=None, stages=[])
+    monkeypatch.setattr(model, 'fit_markerless', lambda *a, **kw: (fit, report))
+    monkeypatch.setattr(effective, '_mapping_identity', lambda mapping: 'e'*64)
+    corrected, result = model.fit_recorded_scene(scene, tmp_path, tmp_path/'out', _recording_rows())
+    assert scene == original and corrected['frames'] == original['frames']
+    for c, old, delta in zip(corrected['cameras'], original['cameras'],
+                             [fit.delta_pose(fit.side_delta), fit.mount], strict=True):
+        np.testing.assert_allclose(c['pose']['value'], old['pose']['value'] @ delta)
+        assert c['pose']['provenance'] == 'optimized' and c['pose']['evidence']
+        assert c['K'] == old['K'] and c['distortion'] == old['distortion']
+    record = result['scene_fit']
+    assert result['status'] == 'FORWARD_ONLY' and record['inverse_approved'] is False
+    portable = effective.joint_profile(record)
+    assert portable.offset_rad == fit.offset_rad and not any(portable.side_delta)
+    np.testing.assert_array_equal(portable.mount, np.eye(4))
+    scene['cameras'][0]['pose']['provenance'] = 'measured'
+    with pytest.raises(ValueError, match='실측 카메라'):
+        model.fit_recorded_scene(scene, tmp_path, tmp_path/'out', _recording_rows())
+
+
+def test_recorded_fit_does_not_move_held_evidence_into_training(tmp_path):
+    from real2sim_builder.calibration import markerless as model
+
+    scene = _rig(tmp_path)
+    rows = _recording_rows()
+    for row in rows:
+        row.update(side=np.zeros((480,640,3),np.uint8), wrist=np.zeros((480,640,3),np.uint8))
+        if row['holdout']:
+            mask = np.zeros((480,640),np.uint8)
+            mask[80:120, 60:120] = 1
+            row['mask'] = mask
+    folder = tmp_path/'fit'
+    candidate, report = model.fit_recorded_scene(scene,tmp_path,folder,rows)
+    assert candidate is None and report['status'] == 'NO_VALIDATED_GAIN'
+    assert report['train'] == list('012345') and report['holdout'] == list('678')
+    assert not report['signals']['side']['used'] and report['signals']['side']['holdout_count'] == 3
+    assert not (folder/'effective_calibration.json').exists()

@@ -8,7 +8,6 @@ from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
 import hashlib
-import json
 import os
 import re
 import shutil
@@ -19,16 +18,12 @@ import numpy as np
 from .io_primitives import (
     DataError, atomic_json, decode_json, digest, encoded, file_sha256,
     link_or_copy_verified, plain, read_json, sync_directory as _sync,
-    write_atomic_bytes,
 )
 
 
-def __getattr__(name):
-    # Keep native.h5py available to tooling without importing it for hardware sessions.
-    if name == 'h5py':
-        import h5py
-        return h5py
-    raise AttributeError(name)
+# Bump when observable collection, replay or continuation semantics change.
+NATIVE_RUN_SCHEMA = 2
+WORKFLOW_CONTRACT_VERSION = 'native-collection/1'
 
 
 def _id(value):
@@ -90,7 +85,7 @@ def recorded_joint_correction(catalog: Catalog, episode: NativeEpisode) -> dict 
     correction = episode.metadata.get('joint_correction')
     if correction is not None:
         return correction
-    # Older Sim sources sometimes only recorded the active SHA at run level.
+    # Live Sim Source records the active adapter once for the collection.
     sha = catalog.execution.get('effective_joint_profile_sha256')
     if sha and catalog.execution.get('engine') != 'real':
         return dict(enabled=True, source='execution', sha256=sha)
@@ -114,29 +109,12 @@ def load_catalog(path,*,expected=None):
     return _load_native_catalog(root, expected=expected)
 
 
-def _segment_identity_record(metadata):
-    """Bind media to its episode and camera using the published identity namespace.
-
-    The physical path is derived from those two IDs. Validate it before hashing
-    so changing a manifest cannot redirect a pinned recording to another file.
-    """
-    episodes = {}
-    for key, row in metadata['episodes'].items():
-        media = {}
-        for camera, info in row['media'].items():
-            relative = f'{_id(key)}/{_id(camera)}.mp4'
-            # Older sealed runs used the identity prefix on disk as well.
-            if info['path'] not in (relative, 'media/' + relative):
-                raise DataError('DATA_INVALID', 'media.path', f'Expected {relative}')
-            media[camera] = {**info, 'path': 'media/' + relative}
-        episodes[key] = {**row, 'media': media}
-    return {**metadata, 'episodes': episodes}
-
-
 def _check_published_segments(root, record):
     """Use the existing run record to distinguish publication from allocation."""
     segments = root / 'segments'
     missing = []
+    if not (root / 'collection.sqlite3').is_file():
+        missing.append('collection.sqlite3')
     if not segments.is_dir():
         missing.append('segments/')
     else:
@@ -159,12 +137,12 @@ def _record_identity(record):
 
 
 def evaluation_sources(catalog, *, record=None):
-    """Return current evaluation first, inherited attempts' origins, and whether depth is uncertain."""
+    """Return the current evaluation followed by each inherited attempt origin."""
     from .curation import EVALUATION_STAGES
 
     stage = catalog.execution.get('stage')
     if catalog.kind != 'native' or stage not in EVALUATION_STAGES:
-        return [], False
+        return []
     if record is None:
         record = read_json(catalog.root / 'run.json')
 
@@ -187,28 +165,22 @@ def evaluation_sources(catalog, *, record=None):
     if record.get('dataset_id') != current['dataset_id']:
         invalid('조회 중 평가 ID가 바뀌었습니다')
     if stage != 'simulation_evaluation' or not ('parent' in record or 'evaluation_ancestry' in record):
-        return [current], False
+        return [current]
     parent = identity(record.get('parent'))
     if parent['dataset_id'] == current['dataset_id']:
         invalid('자기 자신을 참조하는 평가')
-    if 'evaluation_ancestry' in record:
-        source = record['evaluation_ancestry']
-        if (not isinstance(source, dict) or not isinstance(source.get('ancestors'), list)
-                or type(source.get('partial')) is not bool):
-            invalid('재개 출처 형식 오류')
-        ancestors, partial = source['ancestors'], source['partial']
-        count = source.get('inherited_attempts')
-        if type(count) is not int or count < 0 or bool(ancestors) != bool(count):
-            invalid('승계한 시도 수와 재개 출처 불일치')
-        ledger = record.get('attempt_ledger')
-        if isinstance(ledger, dict) and type(ledger.get('count')) is int and count > ledger['count']:
-            invalid('승계한 시도 수가 기록된 평가 시도 수보다 많습니다')
-        if ancestors and identity(ancestors[0]) != parent:
-            invalid('직전 평가와 재개 출처 불일치')
-    else:
-        # Old runs retained just the immediate parent. Never search the old path.
-        ancestors = [parent] if catalog.episodes or history(catalog.root) else []
-        partial = True
+    source = record.get('evaluation_ancestry')
+    if not isinstance(source, dict) or not isinstance(source.get('ancestors'), list):
+        invalid('재개 출처 누락 또는 형식 오류')
+    ancestors = source['ancestors']
+    count = source.get('inherited_attempts')
+    if type(count) is not int or count < 0 or bool(ancestors) != bool(count):
+        invalid('승계한 시도 수와 재개 출처 불일치')
+    ledger = record.get('attempt_ledger')
+    if isinstance(ledger, dict) and type(ledger.get('count')) is int and count > ledger['count']:
+        invalid('승계한 시도 수가 기록된 평가 시도 수보다 많습니다')
+    if ancestors and identity(ancestors[0]) != parent:
+        invalid('직전 평가와 재개 출처 불일치')
     sources = {current['dataset_id']: current}
     for item in ancestors:
         origin = identity(item)
@@ -216,34 +188,30 @@ def evaluation_sources(catalog, *, record=None):
         if key == current['dataset_id'] or (key in sources and sources[key] != origin):
             invalid('자기 참조 또는 동일 평가 ID의 SHA-256 충돌')
         sources[key] = origin
-    return list(sources.values()), partial
+    return list(sources.values())
 
 
 def _load_native_catalog(root, *, expected=None, on_segment=None):
     if not (root/'run.json').is_file():
         raise DataError('DATA_MISSING', 'dataset', f'실행 메타데이터 누락 · {root / "run.json"}')
     record=read_json(root/'run.json')
-    if record.get('kind')!='native_run' or record.get('schema_version')!=1:raise DataError('SCHEMA_UNSUPPORTED','run','Native run required')
+    if record.get('kind')!='native_run' or record.get('schema_version')!=NATIVE_RUN_SCHEMA:raise DataError('SCHEMA_UNSUPPORTED','run','새 Native 형식으로 다시 수집하세요.')
     _check_published_segments(root, record)
-    metadata_path = _path(root, record['metadata_file'])
-    if not metadata_path.is_file():
-        raise DataError('DATA_PARTIAL', 'dataset', f'부분 삭제 · {metadata_path}')
-    metadata=read_json(metadata_path)
+    metadata = record.get('metadata')
+    if not isinstance(metadata, dict):
+        raise DataError('DATA_INVALID', str(root/'run.json'), '수집 메타데이터가 없거나 손상되었습니다.')
     rows=[];metas=[];seen=set()
-    producer_identities={semantic_identity(record['execution'])}
-    for previous in record.get('execution_history',[]):
-        if not isinstance(previous,dict):raise DataError('DATA_INVALID','execution_history','producer execution records required')
-        producer_identities.add(semantic_identity(previous))
+    producer = semantic_identity(record['execution'])
     for folder in sorted((root/'segments').iterdir()):
         if not folder.is_dir():continue
         meta=read_json(folder/'segment.json.gz')
-        if meta.get('execution_identity') not in producer_identities:raise DataError('RESUME_INCOMPATIBLE','execution','segment identity mismatch')
+        if meta.get('execution_identity') != producer:raise DataError('RESUME_INCOMPATIBLE','execution','segment identity mismatch')
         if meta.get('complete') is not True:raise DataError('DATA_INCOMPLETE',str(folder),'unsealed published segment')
         import h5py
-        metas.append(_segment_identity_record(meta))
+        metas.append(meta)
         with h5py.File(folder/'data.hdf5','r') as f:
             names=set(f['data'])
-            if names!=set(meta['episodes']):raise DataError('DATA_INCOMPLETE',str(folder),'published header/count mismatch')
+            if names!=set(meta['episodes']) or names!=set(meta['episode_order']):raise DataError('DATA_INCOMPLETE',str(folder),'published header/count mismatch')
             for key in meta['episode_order']:
                 item=meta['episodes'][key]
                 if item['episode_id'] in seen:raise DataError('EPISODE_CONFLICT','episode_id','duplicate completed identity')
@@ -251,10 +219,10 @@ def _load_native_catalog(root, *, expected=None, on_segment=None):
                 if count!=item['num_frames']:raise DataError('DATA_INCOMPLETE',key,'frame count mismatch')
                 media = {}
                 for camera, info in item['media'].items():
-                    target = _path(folder,info['path'])
-                    other = folder / (info['path'][6:] if info['path'].startswith('media/') else 'media/'+info['path'])
-                    if target.exists() and other.exists() and not target.samefile(other):
-                        raise DataError('DATA_INVALID','media.path','Conflicting legacy and current episode media')
+                    relative = f'{_id(key)}/{_id(camera)}.mp4'
+                    if info['path'] != relative:
+                        raise DataError('DATA_INVALID','media.path',f'Expected {relative}')
+                    target = _path(folder,relative)
                     media[camera] = {**info,'path':str(target)}
                 for info in media.values():
                     p=Path(info['path'])
@@ -262,7 +230,13 @@ def _load_native_catalog(root, *, expected=None, on_segment=None):
                 rows.append(NativeEpisode(item['episode_id'],folder/'data.hdf5',key,count,item['metadata'],media,root))
         if on_segment is not None:
             on_segment(folder.name, meta)
-    identity=DatasetIdentity(record['dataset_id'],digest({'run':_record_identity(record),'segments':metas,'metadata':metadata}))
+    if record.get('closed'):
+        # Published segments can be fewer than claims after an interrupted collection.
+        with _ledger(root) as db:
+            intents, attempts = db.execute('SELECT (SELECT count(*) FROM intents), (SELECT count(*) FROM attempts)').fetchone()
+        if intents < len(metas) or attempts < sum(len(meta['attempts']) for meta in metas):
+            raise DataError('DATA_PARTIAL', str(root/'collection.sqlite3'), '게시된 결과의 원장 기록이 없습니다.')
+    identity=DatasetIdentity(record['dataset_id'],digest({'run':_record_identity(record),'segments':metas}))
     if expected is not None and identity!=expected:raise DataError('INPUT_CHANGED',str(root),'Native metadata identity changed')
     return Catalog(root,identity,tuple(rows),record['execution'],metadata=metadata)
 
@@ -325,11 +299,9 @@ class PublishedSegment:
 class _PublicationIndex:
     """Writer-local state derived only from verified, durably published segments."""
 
-    def __init__(self, record, metadata):
+    def __init__(self, record):
         self.dataset_id = record['dataset_id']
-        prefix = (b'{"metadata":' + encoded(metadata)
-                  + b',"run":' + encoded(_record_identity(record))
-                  + b',"segments":[')
+        prefix = b'{"run":' + encoded(_record_identity(record)) + b',"segments":['
         self.pending = {}
         self.hasher = hashlib.sha256(prefix)
         self.last = None
@@ -348,7 +320,7 @@ class _PublicationIndex:
             self.categories[category] += 1
 
     def add(self, name, metadata):
-        self.pending[name] = encoded(_segment_identity_record(metadata))
+        self.pending[name] = encoded(metadata)
         self.episodes.update((row['episode_id'], name) for row in metadata['episodes'].values())
         for row in metadata['attempts']:
             self.record_attempt(row)
@@ -427,9 +399,9 @@ def _ledger_seal(db, *, prefix=None):
 
 
 def _requires_ledger_seal(record):
-    # Legacy runs still undergo segment and attempt reconciliation.
-    return record is not None and ('attempt_ledger' in record or 'pending_ledger' in record
-                                   or ('attempt_ledger_version' in record and record.get('closed')))
+    from .curation import EVALUATION_STAGES
+    return record is not None and record['execution']['stage'] in EVALUATION_STAGES and (
+        record.get('closed') or 'attempt_ledger' in record or 'pending_ledger' in record)
 
 
 def _verify_ledger(record, db, *, recovering=False):
@@ -461,25 +433,24 @@ class NativeRun:
     def __init__(self,output,execution,*,metadata=None,append=False, parent=None, evaluation_ancestry=None):
         import fcntl
         from .curation import EVALUATION_STAGES
-        self.root=Path(output).resolve();self.execution=read_execution=plain(execution)
+        self.root=Path(output).absolute();self.execution=plain(execution)
         self._publications = None
         if execution.get('stage') not in ('source','annotation','datagen','simulation_evaluation','real_evaluation','teleoperation'):raise DataError('DATA_INVALID','execution.stage','recording stage required')
         if append:
             self._append_existing(metadata)
             return
         try:self.root.mkdir(parents=True,exist_ok=False)
-        except FileExistsError as exc:raise DataError('OUTPUT_EXISTS',str(output),'new output required') from exc
+        except FileExistsError as exc:raise DataError('OUTPUT_EXISTS',str(output),'이미 있는 이름입니다.') from exc
+        self.root=self.root.resolve()
         self._lock = (self.root / '.writer.lock').open('xb')
         try:
             fcntl.flock(self._lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            for name in ('segments', '.staging'):
-                (self.root / name).mkdir()
+            (self.root / 'segments').mkdir()
             with _ledger(self.root, mode='rwc'):
                 pass
             self.metadata = plain(metadata or {})
-            atomic_json(self.root / 'provenance.json.gz', self.metadata, exclusive=True)
-            self.record = {'kind': 'native_run', 'schema_version': 1, 'dataset_id': uuid.uuid4().hex,
-                           'execution': read_execution, 'closed': False, 'metadata_file': 'provenance.json.gz'}
+            self.record = {'kind': 'native_run', 'schema_version': NATIVE_RUN_SCHEMA, 'dataset_id': uuid.uuid4().hex,
+                           'execution': self.execution, 'closed': False, 'metadata': self.metadata}
             if execution['stage'] in EVALUATION_STAGES:
                 self.record['attempt_ledger_version'] = 1
             if parent is not None:
@@ -494,7 +465,7 @@ class NativeRun:
 
     def publication_index(self):
         if self._publications is None:
-            index = _PublicationIndex(self.record, self.metadata)
+            index = _PublicationIndex(self.record)
             _load_native_catalog(self.root, on_segment=index.add)
             for row in _interrupted_attempts(self.root):
                 index.record_attempt(row)
@@ -507,7 +478,9 @@ class NativeRun:
         """Explicit same-path continuation; never reopen a published HDF5 file."""
         self._lock=_inactive(self.root)
         try:
-            catalog=load_catalog(self.root);_validate_continuation(catalog,self.execution,allow_producer_update=True)
+            catalog=load_catalog(self.root);_validate_continuation(catalog,self.execution)
+            if self.execution['stage'] == 'simulation_evaluation':
+                evaluation_sources(catalog)
             if metadata is not None and plain(metadata)!=catalog.metadata:raise DataError('RESUME_INCOMPATIBLE','metadata','Existing provenance must be preserved')
             # The explicit append request may continue past an inactive crashed
             # attempt. Preserve its unknown outcome and consume its ID, no retry.
@@ -515,8 +488,6 @@ class NativeRun:
             self.metadata=catalog.metadata;self.record=read_json(self.root/'run.json')
             self.record['published_segments'] = sorted(
                 folder.name for folder in (self.root/'segments').iterdir() if folder.is_dir())
-            if semantic_identity(self.record['execution'])!=semantic_identity(self.execution):
-                self.record.setdefault('execution_history',[]).append(self.record['execution'])
             self.record['execution']=self.execution;self.record['closed']=False
             if self.execution['stage'] == 'simulation_evaluation':
                 self.record['attempt_ledger_version'] = 1
@@ -592,6 +563,9 @@ class NativeRun:
                     self.record['attempt_ledger'] = _ledger_seal(db)
                 self._check_writer()
             self.record['closed']=True;atomic_json(self.root/'run.json',self.record)
+            staging = self.root / '.staging'
+            if staging.is_dir() and not any(staging.iterdir()):
+                staging.rmdir()
         finally:self._lock.close();self._closed=True
 
     def __enter__(self):return self
@@ -602,12 +576,10 @@ class NativeSegment:
     """Pending official HDF5 file(s). Only commit publishes an acknowledged segment."""
     def __init__(self,owner,claim):
         _,Handler=native_api()
-        self.owner=owner;self.claim=claim;self.folder=owner.root/'.staging'/claim['intent_id'];self.folder.mkdir()
-        env_args=owner.metadata.get('source_data_attrs',{}).get('env_args')
-        recorded=json.loads(env_args) if isinstance(env_args,str) else {}
-        self.handler=Handler();self.handler.create(str(self.folder/'data.hdf5'),env_name=owner.execution.get('env_name',recorded.get('env_name','')))
-        # Original potentially large legacy env_args is losslessly retained once
-        # in provenance.json.gz; each native file has the official env identity.
+        self.owner=owner;self.claim=claim;self.folder=owner.root/'.staging'/claim['intent_id']
+        self.folder.mkdir(parents=True)
+        self.handler=Handler()
+        self.handler.create(str(self.folder/'data.hdf5'),env_name=owner.execution.get('env_name',''))
         self.rows={};self.attempts=[];self.failed=False;self.published=False;self.closed=False
 
     def record_attempt(self,claim,*,status,episode_id=None,diagnostics=None):
@@ -662,6 +634,8 @@ class NativeSegment:
             raise
 
     def commit(self):
+        from ..results import _move
+
         if self.published:return self.result
         if self.failed or self.closed:raise DataError('DATA_INCOMPLETE','segment','failed/closed segment cannot publish')
         try:
@@ -683,7 +657,7 @@ class NativeSegment:
             _sync(self.folder)
             self.owner._check_writer()
             target=_path(self.owner.root,self.claim['target'])
-            os.rename(self.folder,target)
+            _move(self.folder, target)
             self.owner._check_writer()
             self.owner.record.setdefault('published_segments', []).append(target.name)
             atomic_json(self.owner.root / 'run.json', self.owner.record)
@@ -765,41 +739,36 @@ def _history(root, record, *, require_final=False, recovering=False):
         raise DataError('RUN_ACTIVE', str(root), '평가 기록이 아직 종료되지 않았습니다')
     _check_published_segments(root, record)
     for path in sorted((root/'segments').glob('*/segment.json.gz')):rows.extend(read_json(path)['attempts'])
-    published = {row['attempt']:row['intent_id'] for row in rows} if require_final else None
-    rows.extend(_interrupted_attempts(root, published=published, record=record, recovering=recovering))
+    published = {row['attempt']:row['intent_id'] for row in rows}
+    rows.extend(_interrupted_attempts(root, published=published, record=record, final=require_final, recovering=recovering))
     numbers=[row['attempt'] for row in rows]
     if len(set(numbers))!=len(numbers):raise DataError('DATA_INVALID','attempts','duplicate attempt history')
     return sorted(rows,key=lambda row:row['attempt'])
 
 
-def _interrupted_attempts(root, *, published=None, record=None, recovering=False):
-    """For final comparisons, reconcile published attempts with the allocation ledger."""
+def _interrupted_attempts(root, *, published=None, record=None, final=False, recovering=False):
+    """Always reconcile published attempts. Allow extra pending claims while collecting."""
     def interrupted(claims, attempts):
-        if published is not None:
+        if final:
             for claim in claims:
                 if claim['state'] == 'claimed' and not _path(root, claim['target']).is_dir():
                     raise DataError('NATIVE_STATE_UNKNOWN', str(root), '미확정 평가 기록이 있습니다')
         for row in attempts:
             if row['state'] == 'interrupted_unknown':
                 yield {**row, 'status':'interrupted_unknown'}
-            elif published is not None and published.pop(row['attempt'], None) != row['intent_id']:
-                raise DataError('NATIVE_STATE_UNKNOWN', str(root), '평가 시도와 게시 결과가 일치하지 않습니다')
+            elif published is not None and (final or row['attempt'] in published):
+                if published.pop(row['attempt'], None) != row['intent_id']:
+                    raise DataError('NATIVE_STATE_UNKNOWN', str(root), '시도와 게시 결과가 일치하지 않습니다')
         if published:
-            raise DataError('DATA_PARTIAL', str(root), '게시된 평가 시도의 원장 기록이 없습니다')
+            raise DataError('DATA_PARTIAL', str(root), '게시된 시도의 원장 기록이 없습니다')
 
     if not (root / 'collection.sqlite3').is_file():
-        # Both directories were created at run initialization by the JSON writer.
-        legacy = all((root / name).is_dir() for name in ('.claims', 'attempts'))
-        if _requires_ledger_seal(record) or (published is not None and not legacy):
-            raise DataError('DATA_PARTIAL', str(root), '평가 시도 원장 collection.sqlite3 누락')
-        yield from interrupted((read_json(p) for p in (root/'.claims').glob('*.json')),
-                               (read_json(p) for p in sorted((root/'attempts').glob('*.json'))))
-        return
+        raise DataError('DATA_PARTIAL', str(root), '시도 원장 collection.sqlite3 누락')
     with _ledger(root) as db:
         if _requires_ledger_seal(record):
             db.execute('BEGIN')
             _verify_ledger(record, db, recovering=recovering)
-        claims = (decode_json(raw) for (raw,) in db.execute('SELECT record FROM intents')) if published is not None else ()
+        claims = (decode_json(raw) for (raw,) in db.execute('SELECT record FROM intents')) if final else ()
         yield from interrupted(claims, (decode_json(raw) for (raw,) in db.execute('SELECT record FROM attempts ORDER BY attempt')))
 
 
@@ -847,7 +816,7 @@ def recover(root,*,acknowledge_interrupted=False):
                 'staging_promoted':False}
 
 
-def _validate_continuation(catalog,execution,*,allow_producer_update=False):
+def _validate_continuation(catalog,execution):
     old=catalog.execution
     required={'scene_identity','calibration','task_code','engine','recording','model_sha256','active_objects','partition','rng_policy'}
     if old.get('stage')in('datagen','simulation_evaluation'):required.add('seed')
@@ -860,29 +829,7 @@ def _validate_continuation(catalog,execution,*,allow_producer_update=False):
         if ik.get('solver')!='pinocchio_dls' or ik.get('policy')!='best_effort':raise DataError('RESUME_INCOMPATIBLE','ik','only fixed Pinocchio DLS + Best Effort continuation is supported')
         fields={'solver','policy','code_sha256','model_sha256','frame','joint_order','parameters','safety','seed_reference'}
         if not fields<=ik.keys() or any(ik[k] is None for k in fields):raise DataError('RESUME_INCOMPATIBLE','ik','complete explicit solver/code/model/frame/parameters/safety/seed binding required')
-    from .workflow_migration import compatible_workflow, same_placement_after_module_move, same_ik_after_constant_move
-
-    if not compatible_workflow(old, execution, append=allow_producer_update):
-        raise DataError('RESUME_INCOMPATIBLE', 'execution',
-                        'Changed collection contract fields: workflow_code / workflow_contract_version')
-    # Compare the remaining execution contract separately. The original records
-    # still identify their immutable producer segments through semantic_identity.
-    provenance_fields = {'workflow_code', 'workflow_contract_version'}
-    before = {key: value for key, value in old.items() if key not in provenance_fields}
-    after = {key: value for key, value in execution.items() if key not in provenance_fields}
-    if old['stage'] == 'datagen' and same_ik_after_constant_move(before['ik'], after.get('ik') or {}):
-        before['ik'] = after['ik']
-    if ('workflow_contract_version' not in old
-            and same_placement_after_module_move(before.get('task_code'), after.get('task_code'),
-                                                 execution.get('workflow_code', {}))):
-        before['task_code'] = after['task_code']
-    # Historical Source runners only executed Placement declarations. Unused
-    # registry modules used to be hashed too; dropping those does not change
-    # an identical declared placement whose actual module bytes still match.
-    if old['stage']=='source'and before.get('placements')==after.get('placements')and not before.get('source_functions')and not after.get('source_functions'):
-        prior=before.get('task_code',{});current=after.get('task_code',{})
-        if current and set(current)<=set(prior)and all(prior[k]==v for k,v in current.items()):before['task_code']=dict(current)
-    if old['stage'] not in ('source','datagen','simulation_evaluation') or semantic_identity(before)!=semantic_identity(after):raise DataError('RESUME_INCOMPATIBLE','execution','Changed collection contract fields: '+', '.join(k for k in set(before)|set(after)if k not in('max_attempts','target_successes','episodes')and before.get(k)!=after.get(k)))
+    if old['stage'] not in ('source','datagen','simulation_evaluation') or semantic_identity(old)!=semantic_identity(execution):raise DataError('RESUME_INCOMPATIBLE','execution','Changed collection contract fields: '+', '.join(k for k in set(old)|set(execution)if k not in('max_attempts','target_successes','episodes')and old.get(k)!=execution.get(k)))
     attempts=history(catalog.root)
     success_ids=[row.get('episode_id') for row in attempts if row['status']=='success' or (old['stage']=='simulation_evaluation' and row['status']=='failure' and row.get('episode_id') is not None)]
     if set(success_ids)!={ep.episode_id for ep in catalog.episodes} or len(success_ids)!=len(catalog.episodes):raise DataError('RESUME_INCOMPATIBLE','history','accepted attempts and completed Episodes disagree or history is missing')
@@ -893,6 +840,8 @@ def _validate_continuation(catalog,execution,*,allow_producer_update=False):
 
 def resume_to(previous,output,execution,*,independent=False):
     """Reuse closed official segments in a new run, never append to an old file."""
+    from ..results import _move
+
     previous=Path(previous).resolve();lock=_inactive(previous)
     try:
         catalog=load_catalog(previous);old=catalog.execution
@@ -901,35 +850,24 @@ def resume_to(previous,output,execution,*,independent=False):
         prior_record = read_json(previous/'run.json')
         ancestry = None
         if old['stage'] == 'simulation_evaluation':
-            origins, partial = evaluation_sources(catalog, record=prior_record)
-            ancestry = dict(ancestors=origins if attempts else [], inherited_attempts=len(attempts),
-                            partial=bool(attempts) and partial)
+            origins = evaluation_sources(catalog, record=prior_record)
+            ancestry = dict(ancestors=origins if attempts else [], inherited_attempts=len(attempts))
         run = NativeRun(output, execution, metadata=catalog.metadata, parent=vars(catalog.identity),
                         evaluation_ancestry=ancestry)
         try:
-            producer_history=list(prior_record.get('execution_history', []))
-            # A recognized source move changes the current producer hash.
-            # Linked segment headers still identify the original producer.
-            old_identity=semantic_identity(old)
-            if (old_identity!=semantic_identity(execution)
-                    and not any(semantic_identity(item)==old_identity for item in producer_history)):
-                producer_history.append(old)
             if execution['stage'] == 'simulation_evaluation':
                 with _ledger(previous) as db:
                     db.execute('BEGIN')
                     if _requires_ledger_seal(prior_record):
                         _verify_ledger(prior_record, db)
                     run.record['attempt_ledger'] = _ledger_seal(db)
-            if producer_history:
-                run.record['execution_history']=producer_history
-            if producer_history or 'attempt_ledger' in run.record:
                 atomic_json(run.root/'run.json',run.record)
             for folder in (previous/'segments').iterdir():
                 if not folder.is_dir():continue
-                target=run.root/'segments'/folder.name;staging=run.root/'.staging'/('clone-'+folder.name);staging.mkdir()
+                target=run.root/'segments'/folder.name;staging=run.root/'.staging'/('clone-'+folder.name);staging.mkdir(parents=True)
                 for path in folder.rglob('*'):
                     if path.is_file():share_file(path,staging/path.relative_to(folder),independent=independent)
-                _sync(staging);os.rename(staging,target);_sync(target.parent)
+                _sync(staging);_move(staging,target);_sync(target.parent)
             with _ledger(previous) as source, closing(sqlite3.connect(run.root / 'collection.sqlite3')) as target_db:
                 source.backup(target_db)
             run._ordinal = _next_segment_ordinal(run.root)
@@ -945,98 +883,6 @@ def resume_to(previous,output,execution,*,independent=False):
 def recover_unlocked(root):
     intents, attempts = _unresolved_claims(root)
     return intents + attempts
-
-
-def import_hdf5(source,output,*,stage,groups=None,segment_episodes=10,execution=None,independent_media=False):
-    """Explicit existing official/Common HDF5 -> official Native segments.
-
-    No Workbench A-format compatibility. Original arrays retain their native names,
-    dtype and phase; unsupported Tensor leaves and attrs are provenance only.
-    """
-    import h5py
-    import torch
-    EpisodeData,_=native_api();source=Path(source).resolve()
-    if source==Path(output).resolve() or Path(output).resolve().is_relative_to(source.parent):
-        raise DataError('OUTPUT_CONFLICT','output','separate validation/output space required')
-    if type(segment_episodes) is not int or segment_episodes<1:raise DataError('DATA_INVALID','segment_episodes','positive count required')
-    with h5py.File(source,'r') as f:
-        names=sorted(f['data'],key=lambda name:int(name.split('_')[-1])) if groups is None else list(groups)
-        if not names or len(set(names))!=len(names) or not set(names)<=set(f['data']):raise DataError('DATA_INVALID','groups','empty/duplicate/missing native Episodes')
-        root_metadata={'source_sha256':file_sha256(source),'source_root_attrs':plain(dict(f.attrs)),
-                       'source_data_attrs':plain(dict(f['data'].attrs)),'source_pool_order':list(f['data'])}
-        extra={}
-        def external(name,node):
-            if name=='data' or name.startswith('data/'):return
-            extra[name]={'attrs':plain(dict(node.attrs))}
-            if isinstance(node,h5py.Dataset):extra[name]['value']=plain(node[()])
-        f.visititems(external);root_metadata['source_other_groups']=extra
-        cfg=execution or {'stage':stage,'archive_only':True,'identity_availability':'recorded legacy Metadata only; exact runtime Resume not established'}
-        with NativeRun(output,cfg,metadata=root_metadata) as run:
-            segment=None
-            for index,name in enumerate(names):
-                if index%segment_episodes==0:segment=run.segment(f'import-{index:08d}',request={'source_sha256':root_metadata['source_sha256'],'groups':names[index:index+segment_episodes]})
-                group=f['data/'+name];arrays={};unsupported={}
-                def collect(key,node):
-                    if not isinstance(node,h5py.Dataset):return
-                    if node.is_virtual or node.external:raise DataError('DATA_INVALID',key,'external/virtual arrays require explicit resolution')
-                    value=node[()]
-                    if value.dtype.kind in 'biufc':arrays[key]=torch.from_numpy(value)
-                    else:unsupported[key]=plain(value)
-                group.visititems(collect)
-                data={}
-                for key,value in arrays.items():
-                    target=data;parts=key.split('/')
-                    for part in parts[:-1]:target=target.setdefault(part,{})
-                    target[parts[-1]]=value
-                ep=EpisodeData();ep.data=data
-                if 'seed' in group.attrs:ep.seed=int(group.attrs['seed'])
-                if 'success' in group.attrs:ep.success=bool(group.attrs['success'])
-                attrs=plain(dict(group.attrs));videos=json.loads(group.attrs.get('external_videos','{}'))
-                media={camera:_path(source.parent,info['file']) for camera,info in videos.items()}
-                segment.write_episode(ep,episode_id=name,metadata={'pool_key':name,'legacy_attributes':attrs,'non_tensor_arrays':unsupported,
-                    'requested_applied_availability':'only recorded fields; missing telemetry is not reconstructed',
-                    'event_phase':'original pre-step stored boundary; post-step latch/manual mark not shifted'},media=media,independent_media=independent_media)
-                if (index+1)%segment_episodes==0 or index==len(names)-1:segment.commit()
-        return load_catalog(run.root)
-
-
-def import_canonical(source,output,*,stage,episode_ids=None,segment_episodes=10,independent_media=False):
-    """One-shot original Canonical NPY import, not a runtime compatibility reader.
-
-    No FK, frame reinterpretation, MiniVLA model or guessed simulation initial state.
-    """
-    import torch
-    EpisodeData,_=native_api();source=Path(source).resolve();output=Path(output).resolve()
-    if output.is_relative_to(source) or source.is_relative_to(output):raise DataError('OUTPUT_CONFLICT','output','separate output space required')
-    manifest=read_json(source/'manifest.json')
-    if manifest.get('schema_version')!=1:raise DataError('SCHEMA_UNSUPPORTED','manifest','explicit original Canonical /1 required')
-    by_id={row['id']:row for row in manifest['episodes']};ids=list(by_id) if episode_ids is None else list(episode_ids)
-    if not ids or len(set(ids))!=len(ids) or not set(ids)<=by_id.keys():raise DataError('DATA_INVALID','episodes','invalid original selection')
-    metadata={'canonical_manifest':manifest,'source_manifest_sha256':file_sha256(source/'manifest.json')}
-    if (source/'project_provenance.json').is_file():metadata['project_provenance']=read_json(source/'project_provenance.json')
-    with NativeRun(output,{'stage':stage,'archive_only':True},metadata=metadata) as run:
-        for i,id_ in enumerate(ids):
-            if i%segment_episodes==0:segment=run.segment(f'import-{i:08d}')
-            row=by_id[id_];folder=_path(source,row['path']);arrays={p.name:np.load(p,allow_pickle=False) for p in sorted(folder.glob('*.npy'))}
-            if not {'raw_state.npy','raw_action.npy','timestamp.npy'}<=arrays.keys():raise DataError('DATA_INVALID',id_,'explicit raw model arrays/time required')
-            paths={'raw_state.npy':'obs/policy/joint_pos','raw_action.npy':'actions','timestamp.npy':'obs/timestamp'}
-            paths.update({name:'obs/legacy/'+Path(name).stem for name in arrays if name not in paths})
-            data={}
-            for name,value in arrays.items():
-                if value.dtype.kind not in 'biuf':raise DataError('DATA_INVALID',name,'numeric original arrays required')
-                d=data;parts=paths[name].split('/')
-                for part in parts[:-1]:d=d.setdefault(part,{})
-                d[parts[-1]]=torch.from_numpy(value)
-            extras={p.stem:read_json(p) for p in folder.glob('*.json')}
-            ep=EpisodeData();ep.data=data
-            success=extras.get('outcome',{}).get('success')
-            if isinstance(success,bool):ep.success=success
-            segment.write_episode(ep,episode_id=id_,metadata={'canonical_entry':row,'original_json':extras,'array_paths':paths,
-                'recorded_policy_units':manifest.get('units'),'pool_key':id_,'replay_resume_available':False,
-                'action_semantics':'original raw model joint targets; not Mimic TCP deltas; no missing datagen_info synthesized'},
-                media={camera:_path(folder,info['file']) for camera,info in row.get('videos',{}).items()},independent_media=independent_media)
-            if (i+1)%segment_episodes==0 or i==len(ids)-1:segment.commit()
-    return load_catalog(run.root)
 
 
 def collection_settings(options, output, *, stage, resume_dataset=None):

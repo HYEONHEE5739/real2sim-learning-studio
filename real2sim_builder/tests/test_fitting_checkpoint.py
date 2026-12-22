@@ -79,7 +79,7 @@ def test_comparison_mean_must_not_grow_and_allowed_tradeoffs_are_reported():
 def metrics(p,c,error):
     from PIL import Image
     folder=c.root/'fitting/final/previews/w';folder.mkdir(parents=True,exist_ok=True)
-    for kind in ('real','sim','side_by_side','overlay','difference'):
+    for kind in ('real','sim','side_by_side','overlay','diff'):
         if not(folder/(kind+'.png')).exists():Image.new('RGB',(8,8),'white').save(folder/(kind+'.png'))
     return {'input_signature':p.signature(c.scene),'images':[{'image_id':'w','camera_type':'wrist','split':'train','q_measured':[0]*6,'mae':error,'rmse':error,'edge_iou':1-error,'objects':[]}]}
 
@@ -100,9 +100,9 @@ def test_checkpoint_keeps_scene_config_metrics_and_preview(tmp_path):
     manifest=read(best/'manifest.json')
     assert best.parent==c.root/'checkpoints'
     assert not (best/'files').exists()
-    assert read(checkpoint_member(c.root,best,manifest,'reconstruction-config.yaml')) == {'round': 1}
-    assert checkpoint_member(c.root,best,manifest,'previews/w/real.png').read_bytes() == first
-    assert read(checkpoint_member(c.root,best,manifest,'metrics.json'))['input_signature'] == manifest['signature']
+    assert read(checkpoint_member(c.root,manifest,'reconstruction-config.yaml')) == {'round': 1}
+    assert checkpoint_member(c.root,manifest,'previews/w/real.png').read_bytes() == first
+    assert read(checkpoint_member(c.root,manifest,'metrics.json'))['input_signature'] == manifest['signature']
 
 
 def test_proxy_regression_does_not_veto_an_improved_view(tmp_path):
@@ -139,7 +139,7 @@ def test_agent_checkpoint_rejects_regression_in_a_comparison_capture(tmp_path):
     assert report['selection']['status']=='REGRESSED'
     assert {row['image_id'] for row in report['selection']['changes']['geometry']['regressed']}=={'prior'}
     from real2sim_builder.files import checkpoint_member
-    assert read(checkpoint_member(c.root,best,read(best/'manifest.json'),'metrics.json'))['images'][1]['mae']==.2
+    assert read(checkpoint_member(c.root,read(best/'manifest.json'),'metrics.json'))['images'][1]['mae']==.2
 
 
 def test_better_remodel_can_replace_library_closure_but_other_inputs_stay_bound(tmp_path):

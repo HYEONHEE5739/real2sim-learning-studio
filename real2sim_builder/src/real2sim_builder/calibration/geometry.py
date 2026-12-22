@@ -936,6 +936,7 @@ def undistort_evidence(project):
                 raise ValueError('Source image changed before rectification')
             corrected = load_rectified_capture(original, params)
             scratch = project.root / 'scratch/undistorted.png'
+            scratch.parent.mkdir(exist_ok=True)
             Image.fromarray(corrected).save(scratch)
             image['original_path'] = old_path
             image['original_sha256'] = image['sha256']

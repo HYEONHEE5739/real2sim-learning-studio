@@ -43,8 +43,12 @@ def save_session_recipe(directory, prefix, recipe):
     root = Path(directory).resolve()
     root.mkdir(parents=True, exist_ok=True)
     stamp = time.strftime('%Y%m%d')
+    project = recipe.get('inputs', {}).get('project')
+    group = {'scene_capture': 'observations', 'capture_session': 'captures'}.get(recipe['stage'])
     for index in count(1):
         output = root / f'{prefix}_{stamp}_{index:02d}'
+        if project and group and os.path.lexists(Path(project)/'input'/group/output.name):
+            continue  # A scene can still own snapshots after the separate session report is deleted.
         try:
             check_new_output(output)
         except RunError:
@@ -61,11 +65,24 @@ def save_session_recipe(directory, prefix, recipe):
         return path
 
 
+def save_new_script(target, content):
+    from scene_contract.atomic import write_atomic_bytes
+
+    target.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        write_atomic_bytes(target, content, exclusive=True)
+    except FileExistsError as error:
+        raise ValueError(f'이미 있는 이름입니다. 기존 파일을 열거나 다른 이름을 입력하세요 · {target}') from error
+
+
 def run_result_path(handle):
     from ..run import output_matches_run
 
+    if not handle.get('output_path'):
+        return None
     path = Path(handle['output_path'])
-    return path if path.exists() and output_matches_run(path, handle.get('run_dir')) else None
+    journal = None if handle.get('archived') else handle.get('run_dir')
+    return path if path.exists() and output_matches_run(path, journal, run_id=handle.get('run_id')) else None
 
 
 def input_directory(workspace,stage,key):

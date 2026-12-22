@@ -18,7 +18,7 @@ from real2sim_builder.capture import load_session
 from real2sim_builder.export import export_revision
 from real2sim_builder.files import read, sha, write
 from real2sim_builder.project import Project
-from robot_learning_workbench.robot.calibration import JOINTS, native_from_raw
+from robot_learning_workbench.robot.calibration import JOINTS
 from robot_learning_workbench.robot.capture import snapshot_state
 from robot_learning_workbench.robot.snapshots import SnapshotStore
 from test_builder_export import legacy_scene
@@ -29,9 +29,9 @@ def _snapshot(project, store, mapper, identifier, layout, identity, package, seq
     stamp = 2_000_000_000 + sequence * 1_000_000_000
     raw = dict.fromkeys(JOINTS, 2000)
     specs = {name: entry['motor'] for name, entry in mapper.profile['joints'].items()}
-    native = {name: native_from_raw(raw[name], specs[name]) for name in JOINTS}
+    q = list(mapper.raw_to_observation(raw).values())
     interval = {'start': {'monotonic_ns': stamp - 1}, 'end': {'monotonic_ns': stamp}}
-    history = [{'timestamp_ns': stamp - (6-i) * 100_000_000, 'native': native,
+    history = [{'timestamp_ns': stamp - (6-i) * 100_000_000, 'q_measured': q,
                 'raw': raw, 'feedback_interval': interval} for i in range(7)]
     packets = {name: {'read_start': {'monotonic_ns': stamp - 2_000_000},
                      'read_end': {'monotonic_ns': stamp - 1_000_000}, 'sequence': sequence}
@@ -268,7 +268,9 @@ def test_real_qt_selection_candidate_reuse_and_cli_backend_contract(tmp_path, mo
 def gui_probe(tmp_path, mode):
     from PyQt6.QtWidgets import QApplication
     from real2sim_builder import ui_reconstruction as ui, cli
-    from robot_learning_workbench.ui.real_sim_page import RealSimPage
+    from real2sim_builder.ui_refit_inputs import RefitInputs
+    from robot_learning_workbench.ui.jobs import BackendJob
+    from robot_learning_workbench.ui.snapshot_table import SnapshotTable
     app = QApplication([])
     project, package, identity, rows = _fixture(tmp_path,
         second_source=mode in ('mixed_source', 'new_source'), same_layout=mode == 'mixed_source')
@@ -296,30 +298,31 @@ def gui_probe(tmp_path, mode):
                 seen.append({'args':args, 'config':read(path)})
                 assert cli.main(args) == 0
         ui.ReconstructionDialog = ProbeDialog
-        RealSimPage.refresh_scenes = lambda self, force=False: None
         with patch.object(automation, 'run_scene_agent', _agent):
-            page = RealSimPage(sys.executable, [], tmp_path/'workspace')
-            page.stop_timers()
-            page.project = {'project':str(project.root), 'name':project.info['name']}
-            page.scene_combo.blockSignals(True)
-            page.scene_combo.addItem('source', {'project': str(project.root), 'scene':str(package/'scene.json'),
-                                                'revision': identity['revision'], 'engines': ['mujoco']})
-            page.scene_combo.blockSignals(False)
-            for row in rows:
-                page.snapshot_table.append(row)
+            # The Builder's still-photo refit tool owns this selection contract.
             from PyQt6.QtCore import Qt
-            page.buttons()
-            page.history_toggle.click()
             from PyQt6.QtTest import QTest
+            table = SnapshotTable(paired=True, python=sys.executable)
+            table.insertColumn(table.columnCount())
+            for row in rows:
+                table.append(row)
+            inputs = RefitInputs(project, str(package/'scene.json'), [], table,
+                                 catalog_job=BackendJob(sys.executable))
+            errors = []
+            inputs.catalog_ready.connect(errors.append)
+            inputs.change_source()
             for _ in range(500):
-                if not page.refit_inputs.loading:
+                if not inputs.loading:
                     break
                 QTest.qWait(10)
-            assert page.refit_inputs.defaults, page.refit_message.text()
-            for key, checkbox in page.refit_inputs.defaults.items():
+            assert inputs.defaults, errors
+            for key, checkbox in inputs.defaults.items():
                 checkbox.setCheckState(Qt.CheckState.Checked if key == rows[chosen]['id'] else Qt.CheckState.Unchecked)
-            page.refit_button.click()
-            assert seen, page.refit_message.text()
+            dialog = ui.ReconstructionDialog(project.root, sys.executable, refit=True,
+                source_scene=inputs.source.currentData(), refit_request=inputs.request(), engine='mujoco')
+            dialog.exec()
+            dialog.deleteLater()
+            assert seen, errors
             config = seen[0]['config']
             expected = rows[chosen]['id']
             assert config['refit_capture_ids'] == [expected], config
@@ -328,7 +331,8 @@ def gui_probe(tmp_path, mode):
             assert report['status'] == 'DRAFT_READY', report
             assert len(report['selected_images']) == 2
             assert all(expected in key for key in report['selected_images'])
-            page.close()
+            inputs.close()
+            table.close()
         # The user's explicit Reconstruction Memo is the page's normal write.
         assert _immutable(project) == before
         return

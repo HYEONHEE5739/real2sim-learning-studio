@@ -115,7 +115,7 @@ import sys
 root=Path(sys.argv[1]);old=Project.create(root,'A old preview');new=Project.create(root,'B no render')
 folder=old.root/'working/validation/previews/000_side';folder.mkdir(parents=True)
 image=QImage(64,48,QImage.Format.Format_RGB32);image.fill(0x102030)
-for name in ('side_by_side','overlay','difference'):assert image.save(str(folder/(name+'.png')))
+for name in ('side_by_side','overlay','diff'):assert image.save(str(folder/(name+'.png')))
 app=QApplication([]);window=Window(root);window.timer.stop();window.list.setCurrentRow(window.paths.index(old.root));app.processEvents();window.poll()
 assert all(label.pixmap() is not None and not label.pixmap().isNull() for label in window.pictures.values())
 window.list.setCurrentRow(window.paths.index(new.root));app.processEvents();window.poll()

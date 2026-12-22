@@ -21,9 +21,9 @@ def test_new_rig_selection_preserves_the_frozen_workspace_binding(tmp_path, monk
 
     assert automation.reconstruct(project, candidate='new')['robot_rig']==current
     assert automation.reconstruct(project, candidate='paused')['robot_rig']==previous
-    replay = automation.reconstruct(project, candidate='replay', config={'robot_rig':previous})
-    assert (project.root/replay['robot_rig']['path']).resolve()==archived
-    assert replay['robot_rig']['sha256']==previous['sha256']
+    import pytest
+    with pytest.raises(FileNotFoundError):
+        automation.reconstruct(project, candidate='replay', config={'robot_rig':previous})
     assert read(paused/'reconstruction-config.yaml')['robot_rig']==previous
 
 
@@ -35,7 +35,7 @@ def test_empty_inputs_keep_a_measured_draft_without_launching_models_or_export(t
     result=reconstruct(p,candidate='auto_1',config=config)
     assert result['status']=='NEEDS_MORE_DATA' and result['needs']
     c=Candidate(p,'auto_1');assert not c.scene['objects']  # No synthetic measured Object before Scene input preparation
-    assert not(p.root/'working/current_scene.yaml').exists() and not list((p.root/'exports').iterdir())
+    assert not(p.root/'working/current_scene.yaml').exists() and not list((p.root/'exports').glob('*'))
     assert not(c.root/'.cache/inference/sam-job').exists()
     assert p.state['status']=='NEEDS_MORE_DATA'
 
@@ -53,17 +53,17 @@ def test_cli_reconstruction_uses_candidate_configuration_and_retains_original(tm
 
 
 def test_pipeline_lock_can_nest_existing_candidate_operations_but_not_other_threads(tmp_path):
-    from real2sim_builder.candidate import exclusive
+    from real2sim_builder.candidate import exclusive, project_busy
     from concurrent.futures import ThreadPoolExecutor
     import pytest
     p=Project.create(tmp_path,'nested lock')
     with exclusive(p):
         c=Candidate.create(p,'nested')
-        assert c.info['status']=='OPEN'and(p.root/'working/run.lock').exists()
+        assert c.info['status']=='OPEN' and project_busy(p)
         with ThreadPoolExecutor(1)as pool:
             future=pool.submit(Candidate.create,p,'concurrent')
             with pytest.raises(RuntimeError,match='busy'):future.result()
-    assert not(p.root/'working/run.lock').exists()
+    assert not project_busy(p)
 
 
 def test_review_export_owns_cloud_and_mask_and_cannot_promote_the_draft(tmp_path):
@@ -173,14 +173,14 @@ def test_retired_candidate_is_never_resumed_or_changed(tmp_path, monkeypatch):
     assert {path: sha(path) for path in owner.root.rglob('*') if path.is_file()} == before
 
 
-def test_scene_memo_is_one_exact_text_with_legacy_read_only_restore(tmp_path):
+def test_scene_memo_is_one_exact_text_and_ignores_unselected_notes(tmp_path):
     from real2sim_builder.evidence import scene_memo,save_scene_memo
     from real2sim_builder.project import Project
     from real2sim_builder.files import read,write,sha
     a=Project.create(tmp_path/'scenes','A');b=Project.create(tmp_path/'scenes','B')
     legacy=a.root/'input/notes/old.txt';legacy.parent.mkdir();legacy.write_bytes('과거 메모\r\n그대로'.encode())
     evidence=a.evidence;evidence['briefs']=[{'path':'input/notes/old.txt','sha256':sha(legacy)}];write(a.root/'input/evidence.yaml',evidence)
-    before=sha(a.root/'input/evidence.yaml');assert scene_memo(a)['text']=='과거 메모\r\n그대로'
+    before=sha(a.root/'input/evidence.yaml');assert not scene_memo(a)['saved']
     assert sha(a.root/'input/evidence.yaml')==before
     text='두 컵은 같은 종이컵이야.\r\n  свободный текст 🙂\n'
     save_scene_memo(a,text);memo=scene_memo(a)

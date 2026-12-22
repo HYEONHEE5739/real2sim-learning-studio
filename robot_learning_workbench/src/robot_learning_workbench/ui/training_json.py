@@ -71,13 +71,12 @@ class TrainingJsonDialog(QDialog):
                 data['policy'].pop('pretrained_path', None)
             path,_=QFileDialog.getSaveFileName(self,'공식 JSON 새 파일로 저장',str(self.page.workspace/'scripts/train/training.json'),'JSON (*.json)')
             if not path:return
-            target=Path(path).resolve()
+            target=Path(path).absolute()
             if not target.suffix:target=target.with_suffix('.json')
             if target.suffix.lower()!='.json':raise ValueError('JSON 파일로 저장하세요.')
-            from .paths import protected_destination
+            from .paths import protected_destination, save_new_script
             if protected_destination(target,backend_python=self.page.backend_python,workspace=self.page.workspace):raise ValueError('원본/자산 대신 scripts/train에 저장하세요.')
-            target.parent.mkdir(parents=True,exist_ok=True)
-            with target.open('x')as stream:json.dump(data,stream,ensure_ascii=False,indent=2)
+            save_new_script(target,json.dumps(data,ensure_ascii=False,indent=2).encode('utf-8'))
             self.page.settings.set_inputs({'training_config':str(target)});self.status.setText('현재 YAML의 Dataset·출력·Mode에 맞춰 JSON 저장됨 · YAML도 저장 및 적용하세요.');self.page.ready=None
         except Exception as error:self.status.setText(str(error))
 

@@ -32,7 +32,7 @@ def test_evidence_accepts_workspace_alias_and_rejects_internal_symlink(tmp_path)
     alias_source = alias / source.relative_to(project.workspace)
 
     stage = record(candidate, 'comparison', 'COMPLETE', images=[alias_source])
-    image, = read(stage / 'stage.json')['images']
+    image, = stage['images']
     assert image['source'] == source.relative_to(project.root).as_posix()
     assert image['sha256'] == sha(source)
 
@@ -40,7 +40,7 @@ def test_evidence_accepts_workspace_alias_and_rejects_internal_symlink(tmp_path)
     shared.parent.mkdir(parents=True)
     Image.new('RGB', (5, 5), 'blue').save(shared)
     stage = record(candidate, 'comparison', 'COMPLETE', images=[alias / shared.relative_to(project.workspace)])
-    image, = read(stage / 'stage.json')['images']
+    image, = stage['images']
     assert image['source'] == '../../object_assets/cup/v001/reference.png'
     assert image['sha256'] == sha(shared)
 
@@ -55,13 +55,15 @@ def test_evidence_index_escapes_model_text_and_records_files_sha(tmp_path):
     project=Project.create(tmp_path,'Evidence');candidate=Candidate.create(project,'auto')
     script=candidate.root/'author.py';script.write_text('# retained actual Blender script\n')
     stage=record(candidate,'workspace_draft','FAILED',files=[script],summary='<script>bad()</script>',details={'reused':False,'unverified':['back side']})
-    entry=read(stage/'stage.json');assert entry['files'][0]['sha256']==sha(script)
+    entry=read(candidate.root/'evidence/index.json')['stages'][0]
+    assert entry==stage and entry['files'][0]['sha256']==sha(script)
+    assert not (candidate.root/'evidence/workspace_draft').exists()
     html=(candidate.root/'evidence/index.html').read_text()
     assert '<script>bad()'not in html and '&lt;script&gt;'in html
     assert entry['status']=='FAILED'and not entry['images']
 
 
-def test_rebuild_dashboard_from_saved_views_with_legacy_rgb_fallback(tmp_path):
+def test_rebuild_dashboard_from_saved_views_without_extra_index(tmp_path):
     from real2sim_builder.files import write
     from real2sim_builder.visual_evidence import rebuild_index
 
@@ -91,9 +93,9 @@ def test_rebuild_dashboard_from_saved_views_with_legacy_rgb_fallback(tmp_path):
     write(candidate/'workspace/work/experiments/not_official/metrics.json', metrics)
     source_files = {p: sha(p) for p in candidate.rglob('*') if p.is_file() and root not in p.parents}
 
-    page_path = rebuild_index(candidate, backup_legacy=True)
+    page_path = rebuild_index(candidate)
     page = page_path.read_text()
-    assert (root/'index.legacy.html').read_text() == 'legacy'
+    assert not (root/'index.legacy.html').exists()
     assert page.index('FINAL_SUMMARY') < page.index('03_iteration_001')
     assert 'IMPROVED' in page and '-2.25 px' in page and '개별 뷰 상세 보기' in page
     assert 'not_official' not in page
@@ -106,8 +108,8 @@ def test_rebuild_dashboard_from_saved_views_with_legacy_rgb_fallback(tmp_path):
         assert sheet.size == (3*336, 2*290)
     assert all(sha(p) == checksum for p, checksum in source_files.items())
     assert not (source/'previews/pose_0/overlay.png').exists()
-    rebuild_index(candidate, backup_legacy=True)
-    assert (root/'index.legacy.html').read_text() == 'legacy'
+    rebuild_index(candidate)
+    assert not (root/'index.legacy.html').exists()
 
 
 def test_manifest_publication_deduplicates_valid_pngs_and_survives_interruption(tmp_path, monkeypatch):
